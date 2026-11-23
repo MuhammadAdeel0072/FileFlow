@@ -1,4 +1,4 @@
-"""Conversion registry — all Stage 2 converters registered here.
+"""Conversion registry — all implemented converters registered here.
 
 Importing this package registers every implemented conversion on the
 process-wide ``registry`` (see ``registry.py`` for the contract). Only
@@ -9,14 +9,14 @@ one ``register()`` call below + tests.
 
 from __future__ import annotations
 
-from app.conversions import images, pdf, sheets, text
+from app.conversions import images, office, pdf, sheets, text
 from app.conversions.registry import ConversionRegistry, Converter, registry
 
 __all__ = ["registry", "ConversionRegistry", "Converter", "register_all"]
 
 
 def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry:
-    """Register every Stage 2 converter on ``target`` (default: global)."""
+    """Register every implemented converter on ``target`` (default: global)."""
     reg = target or registry
     if len(reg) > 0:
         return reg  # already registered (e.g. re-import in tests)
@@ -66,6 +66,69 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
         pdf.pdf_to_txt,
         description="Extract the text of a PDF into a plain-text file.",
         limitations="Scanned-image PDFs have no text to extract.",
+    )
+    reg.register(
+        "pdf-to-images",
+        {".pdf"},
+        {".zip"},
+        pdf.pdf_to_images,
+        description="Save every page of a PDF as a JPG or PNG image, delivered as a ZIP file.",
+        limitations=(
+            "Rendering only — the images show each page as it looks; "
+            "text is not extracted and scanned pages are not made "
+            "searchable. No OCR is involved."
+        ),
+    )
+    reg.register(
+        "pdf-to-excel",
+        {".pdf"},
+        {".xlsx"},
+        pdf.pdf_to_excel,
+        description="Extract tables from a PDF into a spreadsheet.",
+        limitations=(
+            "Only tables that can be detected from ruling lines and "
+            "text alignment are included; cell values are kept, "
+            "formatting and formulas are not. Scanned PDFs contain "
+            "no detectable tables."
+        ),
+    )
+    reg.register(
+        "pdf-to-word",
+        {".pdf"},
+        {".docx"},
+        pdf.pdf_to_word,
+        description="Turn a PDF into an editable Word document.",
+        limitations=(
+            "Layout is approximated — complex layouts may reflow. "
+            "Scanned PDFs are converted with their images embedded, "
+            "but the text in those images is not editable. No OCR "
+            "is involved."
+        ),
+    )
+    # Office -> PDF (Stage 4 Phase 3, Step 5: LibreOffice headless).
+    reg.register(
+        "word-to-pdf",
+        {".docx"},
+        {".pdf"},
+        office.word_to_pdf,
+        description="Turn a Word document into a PDF.",
+        limitations=(
+            "Rendered with LibreOffice — ordinary documents convert "
+            "faithfully, but complex elements may not render "
+            "identically. Macro-enabled documents are rejected."
+        ),
+    )
+    reg.register(
+        "pptx-to-pdf",
+        {".pptx"},
+        {".pdf"},
+        office.pptx_to_pdf,
+        description="Turn a PowerPoint presentation into a PDF.",
+        limitations=(
+            "Slides render one PDF page each. Transitions, "
+            "animations, and embedded media are not preserved. "
+            "Macro-enabled presentations are rejected."
+        ),
     )
     reg.register(
         "txt-to-pdf",

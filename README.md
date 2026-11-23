@@ -181,11 +181,14 @@ must never be `false` in production.
 - Secrets live in environment variables / `.env` (never committed).
 - No end-to-end encryption is claimed — files are processed server-side.
 
-## Known limits (Stage 3)
+## Known limits (Stage 4 Phase 3)
 
-- 12 converters implemented and tested (PDF merge/split/rotate/compress/
-  extract, PDF→TXT, TXT→PDF, image convert/resize/compress, CSV↔Excel).
-  PDF→Word, Word/PowerPoint→PDF and PDF→Excel are NOT implemented.
+- 17 converters implemented and tested (PDF merge/split/rotate/compress/
+  extract, PDF→TXT, PDF→JPG/PNG, PDF→Excel, PDF→Word, Word→PDF,
+  PowerPoint→PDF, TXT→PDF, image convert/resize/compress, CSV↔Excel).
+  Converted outputs are capped at 100 MB (`MAX_OUTPUT_SIZE_MB`) — a
+  conversion whose output exceeds the cap fails with a clear message
+  instead of completing.
 - Rate limiting is implemented (Stage 4 Phase 1, see above); guest quotas
   are best-effort and cookie-based; the access token lives in
   localStorage, so a successful XSS attack on the frontend origin
@@ -194,10 +197,10 @@ must never be `false` in production.
 - Celery runs in eager mode in tests; the live Redis queue and Docker
   Compose are ready for the Docker-host run (Stage 4 Phase 2) but have
   NOT been run in this VM (no Docker/Redis installed) — the gated
-  live-stack tests skip here and run on Windows Docker Desktop.
-- LibreOffice-dependent conversions (Word/PowerPoint → PDF) and `pdf2docx`
-  (PDF → Word) are **deferred** to a later stage with explicit limitations;
-  they will never be faked with a misleading approximation.
+  live-stack tests skip here and run on Windows Docker Desktop. The
+  backend image now also installs LibreOffice (~400–600 MB extra);
+  the image build and the first `soffice` run inside the container
+  are part of that Windows verification.
 - No live payment processing. Stripe integration is a modular placeholder;
   it is not enabled without provider credentials and verified workflows.
 

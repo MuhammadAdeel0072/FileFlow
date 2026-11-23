@@ -68,6 +68,14 @@ _OPTION_RULES: dict[str, dict[str, callable]] = {
     },
     "image-convert": {"quality": lambda v: _int_range(v, 1, 100, "quality")},
     "image-compress": {"quality": lambda v: _int_range(v, 1, 100, "quality")},
+    # PDF -> images (Stage 4 Phase 3): render DPI, 72-300, and the image
+    # format. The output file itself is a ZIP (like pdf-split); the
+    # format is an option, not an output extension, so the download keeps
+    # the correct application/zip MIME and .zip filename.
+    "pdf-to-images": {
+        "dpi": lambda v: _int_range(v, 72, 300, "dpi"),
+        "image_format": lambda v: _str_in(v, {"jpg", "png"}, "image_format"),
+    },
 }
 
 
@@ -99,6 +107,15 @@ def _int_range(value, low: int, high: int, name: str) -> int:
     if not low <= n <= high:
         raise ValidationError(f"{name} must be between {low} and {high}.")
     return n
+
+
+def _str_in(value, allowed: set[str], name: str) -> str:
+    if not isinstance(value, str):
+        raise ValidationError(f"{name} must be one of {sorted(allowed)}.")
+    cleaned = value.strip().lower()
+    if cleaned not in allowed:
+        raise ValidationError(f"{name} must be one of {sorted(allowed)}.")
+    return cleaned
 
 
 def _pages_str(value) -> str:
@@ -295,7 +312,15 @@ def create_upload(
         filename = upload.filename or ""
         try:
             ext = validate_file(
-                filename, contents[:8192], len(contents), set(conv.input_exts), max_size
+                filename,
+                contents[:8192],
+                len(contents),
+                set(conv.input_exts),
+                max_size,
+                # Full bytes: Office files (DOCX/PPTX/XLSX) are all ZIPs,
+                # so only the full contents can tell them apart and catch
+                # macro-enabled or renamed files (see validation.py).
+                contents=contents,
             )
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None

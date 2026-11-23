@@ -126,7 +126,9 @@ services:
     build:
       context: ./backend
     # Stage 2: real Celery worker (app.workers.celery_app).
-    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info"]
+    # Stage 4 Phase 3: concurrency 2 (approved decision) — LibreOffice
+    # conversions are memory-hungry, so the worker runs two processes.
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
     environment: *backend-env
     volumes:
       - fileflow_storage:/data/storage

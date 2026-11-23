@@ -228,6 +228,46 @@ upgrade is immediate with proration handled by Stripe.
   head, a full register → verify → login → upload → real-worker
   conversion → download journey, and a real-Redis rate-limit check.
 
+### (h) Advanced document converters — validation, LibreOffice, caps, reaper (Stage 4 Phase 3)
+
+- **Five converters added:** PDF→JPG/PNG (as a ZIP of page images),
+  PDF→Excel (pdfplumber tables), PDF→Word (pdf2docx), Word→PDF and
+  PowerPoint→PDF (headless LibreOffice). Total: 17 converters.
+- **OOXML validation:** ZIP contents are inspected — `[Content_Types].xml`
+  plus the type marker (`word/document.xml`, `ppt/presentation.xml`,
+  `xl/workbook.xml`) — rather than trusting extensions or MIME headers.
+  Macro-enabled documents (`vbaProject.bin`) and embedded executables
+  are rejected at upload; the old "any ZIP is `.xlsx`" sniff is gone.
+- **LibreOffice helper** (`app/conversions/office.py`): one isolated
+  temp dir per conversion (input copied in, separate user profile,
+  `HOME` redirected, whole dir removed afterwards); 180 s timeout
+  (below the 240 s Celery soft limit) with a process-group kill on
+  timeout; success judged by exit code AND the output opening as a
+  readable PDF with ≥1 page — never by stderr. The backend image
+  installs LibreOffice Writer/Impress plus metric-compatible fonts
+  (Carlito/Caladea) for Calibri/Cambria documents.
+- **Output-size cap:** after a handler succeeds, `run_conversion`
+  checks the output against `MAX_OUTPUT_SIZE_MB` (100 MB, configurable).
+  Over the cap the output is deleted, the job fails with a clear
+  message, and no quota is consumed. This applies to **all**
+  converters, including the pre-existing ones — a huge pdf-split can
+  now fail where it used to complete.
+- **Stale-job reaper:** the hourly beat sweep also fails jobs stuck in
+  `processing` for more than 30 minutes (no single conversion may run
+  longer than the 180 s LibreOffice timeout / 240 s Celery soft limit,
+  so 30 min means the worker died mid-conversion) and removes any
+  partial output directory. The cutoff keys on `created_at` — there is
+  no `updated_at` column — so under an extreme queue backlog a job
+  could in theory be reaped while converting; that needs 30+ minutes
+  of queueing (20+ jobs ahead at concurrency 2).
+- **Worker concurrency:** 2 in Compose (approved decision) — LibreOffice
+  conversions are memory-hungry. The Docker image grows ~400–600 MB
+  with the LibreOffice packages.
+- **Fidelity stance:** no OCR anywhere. Scanned PDFs convert with
+  images embedded (PDF→Word) or fail clearly (PDF→Excel, no detectable
+  tables). Layout is approximated for PDF→Word; LibreOffice renders
+  ordinary Office documents faithfully but complex elements may differ.
+
 ## Security rules
 
 - Treat uploads as untrusted: server-side MIME sniffing + extension

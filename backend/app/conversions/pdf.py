@@ -12,10 +12,14 @@ import io
 import zipfile
 from pathlib import Path
 
+import pdfplumber
 import pymupdf  # PyMuPDF
+from openpyxl import Workbook
+from pdf2docx import Converter
 from pypdf import PdfReader, PdfWriter
 
 from app.conversions.registry import ConversionError
+from app.core.config import settings
 
 
 def _ensure_output(output_path: Path) -> None:
@@ -213,4 +217,202 @@ def pdf_to_txt(input_path: Path, output_path: Path, options: dict) -> None:
         output_path.write_text("\n".join(parts), encoding="utf-8")
     except Exception:
         raise ConversionError("The text file could not be written.") from None
+    _ensure_output(output_path)
+
+
+def pdf_to_images(input_path: Path, output_path: Path, options: dict) -> None:
+    """Render every page of a PDF as an image; the output is a ZIP.
+
+    ``options["image_format"]`` is ``"jpg"`` (default) or ``"png"``;
+    ``options["dpi"]`` (default: ``settings.pdf_to_images_default_dpi``)
+    controls the render resolution (72-300). JPG is encoded at quality
+    90, PNG is lossless. Page count is capped by
+    ``settings.pdf_to_images_max_pages``. Members are named
+    ``<stem>-page-01.jpg`` etc. inside the ZIP.
+
+    Limitation: this renders pages as they look — text is not extracted
+    and scanned pages are not made searchable. No OCR is involved.
+    """
+    image_format = str(options.get("image_format") or "jpg").lower()
+    if image_format not in ("jpg", "png"):
+        raise ConversionError("Choose JPG or PNG as the image format.")
+    raw_dpi = options.get("dpi")
+    if raw_dpi is None:
+        dpi = settings.pdf_to_images_default_dpi
+    else:
+        try:
+            dpi = int(raw_dpi)
+        except (TypeError, ValueError):
+            raise ConversionError(
+                "DPI must be a whole number between 72 and 300."
+            ) from None
+    if not 72 <= dpi <= 300:
+        raise ConversionError("DPI must be between 72 and 300.")
+    try:
+        doc = pymupdf.open(str(input_path))
+    except Exception:
+        raise ConversionError(
+            "This PDF could not be read — it may be corrupt or password-protected."
+        ) from None
+    try:
+        if doc.needs_pass:
+            raise ConversionError(
+                "This PDF is password-protected. Please remove the "
+                "password and try again."
+            )
+        total = len(doc)
+        if total == 0:
+            raise ConversionError("This PDF has no pages to convert.")
+        if total > settings.pdf_to_images_max_pages:
+            raise ConversionError(
+                f"This PDF has {total} pages; at most "
+                f"{settings.pdf_to_images_max_pages} pages can be "
+                "converted to images at once."
+            )
+        stem = input_path.stem
+        try:
+            with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for i, page in enumerate(doc, start=1):
+                    pix = page.get_pixmap(dpi=dpi)
+                    buf = io.BytesIO()
+                    if image_format == "jpg":
+                        pix.pil_save(buf, format="JPEG", quality=90)
+                    else:
+                        pix.pil_save(buf, format="PNG")
+                    zf.writestr(f"{stem}-page-{i:02d}.{image_format}", buf.getvalue())
+        except ConversionError:
+            raise
+        except Exception:
+            raise ConversionError("The PDF pages could not be rendered.") from None
+    finally:
+        doc.close()
+    _ensure_output(output_path)
+
+
+def pdf_to_excel(input_path: Path, output_path: Path, options: dict) -> None:
+    """Extract tables from a PDF into an Excel workbook (pdfplumber).
+
+    One sheet per PDF page that contains at least one detected table
+    (``Page 1``, ``Page 2``, ...), plus a ``Summary`` sheet listing the
+    page count and tables found per page. Cell values are kept;
+    formatting and formulas are not. Page count is capped by
+    ``settings.pdf_to_excel_max_pages``.
+
+    Limitation: only tables pdfplumber can detect from ruling lines
+    and text alignment are reconstructed. Merged cells are approximated,
+    borderless tables often fail, and a PDF with no detectable tables
+    fails with a clear message instead of an empty workbook. Scanned
+    PDFs contain no text layer, so they contain no tables either. No
+    OCR is involved.
+    """
+    try:
+        pdf = pdfplumber.open(str(input_path))
+    except Exception:
+        raise ConversionError(
+            "This PDF could not be read — it may be corrupt or password-protected."
+        ) from None
+    try:
+        total = len(pdf.pages)
+        if total == 0:
+            raise ConversionError("This PDF has no pages to convert.")
+        if total > settings.pdf_to_excel_max_pages:
+            raise ConversionError(
+                f"This PDF has {total} pages; at most "
+                f"{settings.pdf_to_excel_max_pages} pages can be "
+                "converted to Excel at once."
+            )
+        workbook = Workbook()
+        summary = workbook.active
+        summary.title = "Summary"
+        summary.append(["FileFlow PDF to Excel"])
+        summary.append(["Pages in PDF", total])
+        summary.append([])
+        summary.append(["Page", "Tables found"])
+        found_any = False
+        for i, page in enumerate(pdf.pages, start=1):
+            try:
+                tables = page.extract_tables() or []
+            except ConversionError:
+                raise
+            except Exception:
+                raise ConversionError(
+                    "The tables could not be extracted from this PDF."
+                ) from None
+            summary.append([i, len(tables)])
+            if not tables:
+                continue
+            found_any = True
+            ws = workbook.create_sheet(f"Page {i}")
+            for table in tables:
+                for row in table:
+                    ws.append([("" if cell is None else cell) for cell in row])
+                ws.append([])  # blank row between tables on the same page
+        if not found_any:
+            raise ConversionError(
+                "No tables could be detected in this PDF. Only PDFs "
+                "with visible tables can be converted to Excel."
+            )
+        summary.append([])
+        summary.append(
+            [
+                "Note",
+                "Only tables that could be detected are included. "
+                "Cell values are kept; formatting and formulas are not.",
+            ]
+        )
+        try:
+            workbook.save(str(output_path))
+        except Exception:
+            raise ConversionError("The spreadsheet could not be created.") from None
+    finally:
+        pdf.close()
+    _ensure_output(output_path)
+
+
+def pdf_to_word(input_path: Path, output_path: Path, options: dict) -> None:
+    """Convert a PDF into an editable Word document (pdf2docx).
+
+    Text, tables, and images are reconstructed; page count is capped
+    by ``settings.pdf_to_word_max_pages`` and checked before converting.
+
+    Limitation: layout is approximated — multi-column layouts,
+    footnotes, equations, and complex formatting may reflow. Scanned
+    (image-only) PDFs are converted with their images embedded, but
+    the text in those images is not editable. No OCR is involved.
+    """
+    try:
+        doc = pymupdf.open(str(input_path))
+    except Exception:
+        raise ConversionError(
+            "This PDF could not be read — it may be corrupt or password-protected."
+        ) from None
+    try:
+        if doc.needs_pass:
+            raise ConversionError(
+                "This PDF is password-protected. Please remove the "
+                "password and try again."
+            )
+        total = len(doc)
+        if total == 0:
+            raise ConversionError("This PDF has no pages to convert.")
+        if total > settings.pdf_to_word_max_pages:
+            raise ConversionError(
+                f"This PDF has {total} pages; at most "
+                f"{settings.pdf_to_word_max_pages} pages can be "
+                "converted to Word at once."
+            )
+    finally:
+        doc.close()
+    try:
+        converter = Converter(str(input_path))
+        try:
+            converter.convert(str(output_path))
+        finally:
+            converter.close()
+    except ConversionError:
+        raise
+    except Exception:
+        raise ConversionError(
+            "The PDF could not be converted to Word."
+        ) from None
     _ensure_output(output_path)

@@ -110,11 +110,12 @@ def test_list_conversions_only_lists_implemented(client: TestClient) -> None:
     names = {c["name"] for c in resp.json()["conversions"]}
     assert names == {
         "pdf-merge", "pdf-split", "pdf-rotate", "pdf-compress",
-        "pdf-extract-pages", "pdf-to-txt", "txt-to-pdf",
+        "pdf-extract-pages", "pdf-to-txt", "pdf-to-images", "pdf-to-excel",
+        "pdf-to-word", "word-to-pdf", "pptx-to-pdf", "txt-to-pdf",
         "image-convert", "image-resize", "image-compress",
         "csv-to-excel", "excel-to-csv",
     }
-    assert "pdf-to-word" not in names  # deferred, never advertised
+    assert "jpg-to-pdf" not in names  # deferred, never advertised
 
 
 def test_upload_rejects_disallowed_extension(client: TestClient) -> None:
@@ -163,7 +164,7 @@ def test_upload_rejects_unknown_conversion(client: TestClient) -> None:
     resp = _upload(
         client,
         files=[("files", ("doc.pdf", io.BytesIO(pdf), "application/pdf"))],
-        conversion="pdf-to-word",
+        conversion="pdf-to-magic",
     )
     assert resp.status_code == 400
 

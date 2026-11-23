@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.core.config import settings  # noqa: E402
 from app.db import SessionLocal  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import ConversionJob, Subscription, User, _utcnow  # noqa: E402
@@ -129,6 +130,33 @@ def test_failed_conversion_does_not_consume_quota(client) -> None:
     assert body["error_message"]  # "Page 99 is outside this 1-page PDF."
     assert _overview(client, token)["usage"]["conversions_used"] == 0
     # The next real conversion still succeeds (quota untouched).
+    resp = _upload_pdf(client, token)
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "completed"
+    assert _overview(client, token)["usage"]["conversions_used"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Output-size cap (Stage 4 Phase 3, Step 7): an output over the limit
+# fails the job and consumes no quota.
+# ---------------------------------------------------------------------------
+
+
+def test_output_size_cap_fails_without_consuming_quota(
+    client, monkeypatch
+) -> None:
+    token, _ = _make_user(client, "quota-cap@example.com")
+    # 0 MB: any non-empty output is over the cap.
+    monkeypatch.setattr(settings, "max_output_size_mb", 0)
+    resp = _upload_pdf(client, token)
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["status"] == "failed"
+    assert "too large" in body["error_message"]
+    assert "maximum output size is 0 MB" in body["error_message"]
+    assert _overview(client, token)["usage"]["conversions_used"] == 0
+    # With the cap restored the same conversion succeeds.
+    monkeypatch.setattr(settings, "max_output_size_mb", 100)
     resp = _upload_pdf(client, token)
     assert resp.status_code == 202
     assert resp.json()["status"] == "completed"

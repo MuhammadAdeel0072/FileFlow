@@ -4,6 +4,7 @@ Every secret / deployment-specific value comes from the environment (or a
 ``.env`` file in local dev). No secret is ever hardcoded here.
 """
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +52,25 @@ class Settings(BaseSettings):
     mail_from: str = "noreply@fileflow.local"
     email_token_ttl_hours: int = 24
     password_reset_token_ttl_minutes: int = 60
+
+    # Conversion limits (Stage 4 Phase 3). All env-overridable with safe
+    # defaults; pydantic rejects invalid values at startup so a bad
+    # deployment fails loudly instead of running with no limits.
+    # libreoffice_binary is the soffice executable used for Word /
+    # PowerPoint -> PDF (overridable for tests / local dev).
+    libreoffice_binary: str = "soffice"
+    # Per-conversion subprocess timeout, in seconds. Must stay below the
+    # Celery soft time limit (240 s) so a timeout is recorded as a clean
+    # job failure instead of a killed worker.
+    libreoffice_timeout_seconds: int = Field(default=180, ge=1)
+    pdf_to_word_max_pages: int = Field(default=200, ge=1)
+    pdf_to_excel_max_pages: int = Field(default=200, ge=1)
+    pdf_to_images_max_pages: int = Field(default=100, ge=1)
+    pdf_to_images_default_dpi: int = Field(default=150, ge=72, le=300)
+    # Largest converted output a job may produce, in MB. Enforced in the
+    # worker after conversion; an over-cap output is deleted and the job
+    # fails with a clear message instead of filling storage.
+    max_output_size_mb: int = Field(default=100, ge=1)
 
     # Rate limiting (Stage 4 Phase 1). Every limit is env-overridable
     # (e.g. RATE_LIMIT_LOGIN_IP=10). Limits are read at request time,

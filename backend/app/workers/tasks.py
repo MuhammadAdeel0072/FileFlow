@@ -32,6 +32,7 @@ _MIME_BY_EXT = {
     ".txt": "text/plain",
     ".csv": "text/csv",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".jpg": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
@@ -84,6 +85,26 @@ def run_conversion(self, job_id: str) -> str:
             ) from None
 
         size = out.stat().st_size
+        # Global output-size cap (Stage 4 Phase 3, Step 7): a conversion
+        # whose output exceeds the limit fails instead of completing —
+        # this applies to every converter, including the pre-existing
+        # ones (a huge pdf-split can now fail where it used to
+        # complete). The output is deleted and no quota is consumed.
+        max_output_bytes = settings.max_output_size_mb * 1024 * 1024
+        if size > max_output_bytes:
+            try:
+                out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            job.status = "failed"
+            job.error_message = (
+                f"The converted file is too large "
+                f"({size / 1024 / 1024:.1f} MB). The maximum output "
+                f"size is {settings.max_output_size_mb} MB."
+            )
+            job.completed_at = _utcnow()
+            session.commit()
+            return "failed_output_too_large"
         # Quota is consumed ONLY on success, and only here — failed
         # conversions (the except paths below) never consume quota.
         # consume_quota_on_completion atomically increments the owner's

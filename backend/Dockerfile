@@ -13,11 +13,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# System deps: tesseract binary for OCR; LibreOffice is intentionally NOT
-# installed in Stage 1 (LibreOffice-dependent converters are deferred).
+# System deps: tesseract binary for OCR; LibreOffice for Word /
+# PowerPoint -> PDF conversions (Stage 4 Phase 3, Step 5) with
+# metric-compatible fonts so Calibri/Cambria documents render with the
+# right metrics (fonts-crosextra-carlito/caladea).
 # curl is used by the Compose healthcheck path (python urllib).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr curl \
+        libreoffice-writer-nogui libreoffice-impress-nogui \
+        fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r app && useradd -r -g app -d /app app \
     && mkdir -p /data/storage && chown -R app:app /app /data/storage

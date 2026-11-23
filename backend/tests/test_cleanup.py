@@ -141,3 +141,55 @@ def test_sweep_removes_soft_deleted_users_files(db_session: Session) -> None:
     assert db_session.query(ConvertedFile).count() == 1
     # The job rows themselves are kept (history/audit).
     assert db_session.get(ConversionJob, job_gone.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# Stale-job reaper (Stage 4 Phase 3, Step 7)
+# ---------------------------------------------------------------------------
+
+
+def test_sweep_fails_stale_processing_jobs(db_session: Session) -> None:
+    old = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="processing",
+        created_at=_utcnow() - timedelta(minutes=31),
+    )
+    fresh = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="processing",
+    )
+    db_session.add_all([old, fresh])
+    db_session.commit()
+    # A partial output left behind by the killed handler.
+    out_dir = storage_root() / "outputs" / old.id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "partial.txt").write_bytes(b"partial")
+    result = sweep_expired(db_session)
+    assert result["stale_jobs_failed"] == 1
+    db_session.refresh(old)
+    db_session.refresh(fresh)
+    assert old.status == "failed"
+    assert "interrupted" in old.error_message
+    assert old.completed_at is not None
+    assert fresh.status == "processing"
+    assert not out_dir.exists()
+
+
+def test_sweep_ignores_recent_processing_jobs(db_session: Session) -> None:
+    job = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="processing",
+        created_at=_utcnow() - timedelta(minutes=5),
+    )
+    db_session.add(job)
+    db_session.commit()
+    result = sweep_expired(db_session)
+    assert result["stale_jobs_failed"] == 0
+    db_session.refresh(job)
+    assert job.status == "processing"

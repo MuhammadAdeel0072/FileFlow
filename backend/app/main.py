@@ -1,7 +1,7 @@
-"""FileFlow API — FastAPI application entrypoint (Stage 1 foundation).
+"""FileFlow API — FastAPI application entrypoint.
 
-Only the health endpoints exist so far. Routers for auth, uploads, jobs and
-downloads land in later stages.
+Stage 2: health + uploads/jobs/conversions + signed downloads.
+Routers for auth, billing and dashboard land in later stages.
 """
 
 from contextlib import asynccontextmanager
@@ -10,8 +10,11 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api import downloads, uploads
+from app.conversions import register_all  # noqa: F401  (registers converters)
 from app.core.config import settings
 from app.core.logging import configure_logging
+from app.db import init_db
 
 logger = configure_logging(settings.log_level)
 
@@ -19,6 +22,7 @@ logger = configure_logging(settings.log_level)
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     logger.info("fileflow backend starting (environment=%s)", settings.environment)
+    init_db()
     yield
     logger.info("fileflow backend shutting down")
 
@@ -37,6 +41,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(uploads.router)
+app.include_router(downloads.router)
 
 
 @app.get("/health", tags=["health"])

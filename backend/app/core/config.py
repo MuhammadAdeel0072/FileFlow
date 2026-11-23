@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     guest_retention_hours: int = 24
     authed_retention_days: int = 7
     download_link_ttl_minutes: int = 60
+    # Tests / local eager execution: when True, Celery tasks run in-process
+    # (task_always_eager). Live deployments must leave this False; the
+    # worker then consumes from Redis. Never enabled in production.
+    celery_task_always_eager: bool = False
 
 
 settings = Settings()

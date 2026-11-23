@@ -1,0 +1,92 @@
+"""Cleanup sweep tests (Stage 2).
+
+Creates expired + fresh file rows with real files on disk, runs the
+sweep, and proves the expired ones are gone (row + bytes) while the
+fresh ones survive.
+"""
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from app.core.storage import storage_root
+from app.db import SessionLocal
+from app.models import ConversionJob, ConvertedFile, UploadedFile
+from app.workers.cleanup import sweep_expired
+
+
+def _past() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)
+
+
+def _future() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=23)
+
+
+def _seed_file(session: Session, job_id: str, kind: str, expires, name: str) -> Path:
+    root = storage_root()
+    directory = root / kind / job_id
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_bytes(b"%PDF-1.4 fake content")
+    if kind == "uploads":
+        row = UploadedFile(
+            job_id=job_id,
+            stored_filename=path.name,
+            original_filename="doc.pdf",
+            mime_type="application/pdf",
+            size_bytes=path.stat().st_size,
+            expires_at=expires,
+        )
+    else:
+        row = ConvertedFile(
+            job_id=job_id,
+            stored_filename=path.name,
+            mime_type="application/pdf",
+            size_bytes=path.stat().st_size,
+            expires_at=expires,
+        )
+    session.add(row)
+    return path
+
+
+def test_sweep_removes_expired_files_and_rows(db_session: Session) -> None:
+    job = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="completed",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    expired_up = _seed_file(db_session, job.id, "uploads", _past(), "expired_up.pdf")
+    expired_out = _seed_file(db_session, job.id, "outputs", _past(), "expired_out.pdf")
+    fresh_up = _seed_file(db_session, job.id, "uploads", _future(), "fresh_up.pdf")
+    db_session.commit()
+
+    result = sweep_expired(db_session)
+    assert result["rows_removed"] == 2
+    assert not expired_up.exists()
+    assert not expired_out.exists()
+    assert fresh_up.exists()
+    assert db_session.query(UploadedFile).count() == 1
+    assert db_session.query(ConvertedFile).count() == 0
+
+
+def test_sweep_keeps_unexpired_files(db_session: Session) -> None:
+    job = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="completed",
+    )
+    db_session.add(job)
+    db_session.commit()
+    fresh = _seed_file(db_session, job.id, "outputs", _future(), "fresh_out.pdf")
+    db_session.commit()
+    result = sweep_expired(db_session)
+    assert result["rows_removed"] == 0
+    assert fresh.exists()
+    assert db_session.query(ConvertedFile).count() == 1

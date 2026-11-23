@@ -3,12 +3,14 @@
 FileFlow is an online document and file conversion SaaS: upload a file, pick an
 output format, convert, download. No desktop software to install.
 
-> **Stage 1 status (2026-11-23): foundation only.** The repo contains the
-> project skeleton — FastAPI backend with a health endpoint, a Next.js
-> frontend shell, Docker Compose definitions, and docs. **No conversion,
-> authentication, database, or background queue is implemented yet.** The
-> homepage upload card is a labelled shell; it does not upload or convert
-> anything. See `docs/PLAN.md` for the staged roadmap.
+> **Stage 2 status (2026-11-23): first real conversions work.** Uploads,
+> server-side validation, Celery background conversion, signed expiring
+> downloads and retention cleanup are implemented and tested (39 backend
+> tests). Working converters: PDF merge/split/rotate/compress/extract,
+> PDF→TXT, TXT→PDF, image convert/resize/compress, CSV↔Excel. Auth,
+> quotas, dashboard and subscriptions are NOT implemented yet (Stage 3).
+> Docker Compose and the live Redis queue have not been run in this VM
+> (no Docker/Redis here) — see `docs/PLAN.md` for the staged roadmap.
 
 ## Stack
 
@@ -79,15 +81,18 @@ Quotas are enforced **server-side** with an atomic DB transaction
 - Secrets live in environment variables / `.env` (never committed).
 - No end-to-end encryption is claimed — files are processed server-side.
 
-## Known limits (Stage 1)
+## Known limits (Stage 2)
 
-- No converters implemented yet — the conversion registry is a contract only.
-- No auth, no database tables, no Celery worker wired up.
+- 12 converters implemented and tested (PDF merge/split/rotate/compress/
+  extract, PDF→TXT, TXT→PDF, image convert/resize/compress, CSV↔Excel).
+  PDF→Word, Word/PowerPoint→PDF and PDF→Excel are NOT implemented.
+- No auth, quotas, dashboard or subscriptions yet (Stage 3).
+- Celery runs in eager mode in tests; the live Redis queue and Docker
+  Compose have NOT been run in this VM (no Docker/Redis installed) —
+  YAML-validated only until run on a Docker host.
 - LibreOffice-dependent conversions (Word/PowerPoint → PDF) and `pdf2docx`
   (PDF → Word) are **deferred** to a later stage with explicit limitations;
   they will never be faked with a misleading approximation.
-- Docker Compose is defined but **not runnable in this VM** (no Docker
-  installed); it is YAML-validated only until run on a Docker host.
 - No live payment processing. Stripe integration is a modular placeholder;
   it is not enabled without provider credentials and verified workflows.
 

@@ -38,7 +38,8 @@ export default function HomePage() {
           Popular tools
         </h2>
         <p className="mt-1 text-ink-500">
-          The conversions people use most — more tools are on the way.
+          The conversions people use most — the ones marked available work
+          today; more tools are on the way.
         </p>
         <ul className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {popularTools.map((tool) => (
@@ -52,9 +53,15 @@ export default function HomePage() {
                 {tool.inputFormat} → {tool.outputFormat}
               </p>
               <p className="mt-3">
-                <span className="inline-block rounded-full bg-brand-50 px-3 py-1 text-xs font-medium text-brand-700">
-                  Coming in Stage 2
-                </span>
+                {tool.implemented ? (
+                  <span className="inline-block rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700">
+                    Available now
+                  </span>
+                ) : (
+                  <span className="inline-block rounded-full bg-brand-50 px-3 py-1 text-xs font-medium text-brand-700">
+                    Coming soon
+                  </span>
+                )}
               </p>
             </li>
           ))}

@@ -45,6 +45,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.guest import read_guest_id
+from app.core.rate_limit import limit_download
 from app.core.security import get_optional_user
 from app.core.signing import owner_key_for_job, verify_download
 from app.core.storage import friendly_output_filename, stored_file_path
@@ -62,6 +63,7 @@ def download_file(
     request: Request,
     session: Session = Depends(get_session),
     user: User | None = Depends(get_optional_user),
+    _limited: None = Depends(limit_download),
 ):
     """Serve a converted file behind a signed, expiring, owner-bound token."""
     verified = verify_download(token)

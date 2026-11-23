@@ -28,8 +28,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+import fakeredis  # noqa: E402
+
+from app.core import rate_limit  # noqa: E402
+from app.core.config import settings  # noqa: E402
 from app.db import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
+
+# Rate limiting (Stage 4 Phase 1) stays ON in every test — the limiter
+# runs against a fakeredis client with generous limits, so the 89
+# pre-existing tests (which make many requests from one test-client IP)
+# never trip a production limit. This is test isolation, not disabling:
+# ``rate_limit_enabled`` stays True and the counting code runs on every
+# limited request. test_rate_limit.py overrides the limits to tiny
+# values and flushes the fake Redis to exercise the real behaviour.
+rate_limit.set_client(fakeredis.FakeRedis(decode_responses=True))
+for _name in (
+    "login_ip",
+    "login_email",
+    "register_ip",
+    "refresh_ip",
+    "forgot_ip",
+    "forgot_email",
+    "reset_ip",
+    "verify_ip",
+    "upload_user",
+    "upload_guest",
+    "upload_ip",
+    "download_user",
+    "download_ip",
+    "change_password_user",
+):
+    setattr(settings, f"rate_limit_{_name}", 100_000)
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +70,7 @@ def _clean_db_and_storage():
     if _TEST_STORAGE.exists():
         shutil.rmtree(_TEST_STORAGE)
     _TEST_STORAGE.mkdir(parents=True, exist_ok=True)
+    rate_limit.get_client().flushall()
     yield
     # Leave the tables in place; the next test resets them again.
 

@@ -39,6 +39,7 @@ backend/
     core/
       config.py        pydantic-settings (env-based, no secrets in code)
       logging.py       structured JSON logging
+      rate_limit.py    (Stage 4) Redis fixed-window rate limiting
       security.py      (Stage 5) JWT, password hashing, signed links
     api/               routers: auth, uploads, jobs, downloads, billing
     models/            SQLAlchemy models (one file per entity)
@@ -143,13 +144,53 @@ upgrade is immediate with proration handled by Stripe.
   rows/files. The policy is shown to users on the homepage footer and in
   account settings.
 
+### (f) Rate limiting — Redis-backed, fail closed (Stage 4 Phase 1)
+- **Store:** the same Redis that backs Celery (`settings.redis_url`),
+  keys prefixed `ff:rl:` so they never collide with broker keys.
+  Never in-memory counters — a second backend instance must see the
+  same counts.
+- **Algorithm:** fixed-window counter, one atomic Lua script (`INCR`
+  + `EXPIRE` when the count is 1). The known boundary-burst caveat
+  (up to 2x the limit across a window edge) is acceptable: these are
+  abuse ceilings, not billing.
+- **Enforcement:** FastAPI dependencies on each protected route, so a
+  rejected request never touches the DB or storage. `X-RateLimit-Limit
+  / -Remaining / -Reset` on every limited response (copied onto the
+  final response by a pure-ASGI middleware, so they survive error
+  responses too); 429 carries `Retry-After` and one generic body
+  everywhere — no scope, identifier, or account ever leaks.
+- **Fail closed:** any Redis `ConnectionError`/`TimeoutError` is a
+  503 with `Retry-After: 30`. Never a silent pass-through, never an
+  in-memory fallback. Health endpoints are unlimited, so liveness
+  probes still answer during a Redis outage.
+- **IP identification:** direct peer IP only. `X-Forwarded-For` is
+  honoured only when the peer is in `trusted_proxies` (CIDRs, default
+  empty) — no reverse proxy is configured yet, so forwarded headers
+  are never trusted (Anti's decision, 2026-11-23).
+- **Email-dimension keys** (login, forgot-password) use the SHA-256 of
+  the normalised email; the plaintext address is never in Redis.
+- **Limits (env-overridable, see `app/core/config.py`):** login 10/15 min
+  per IP + 5/15 min per email; register 5/hour per IP; refresh 60/hour
+  per IP (per-user is impossible pre-handler: the user is only known
+  after rotating the refresh token); forgot-password 5/hour per email +
+  10/hour per IP; reset-password and verify-email 10/hour per IP;
+  uploads 30/hour per user, 10/hour per IP for guests, plus a 60/hour
+  per-IP ceiling; downloads 120/hour per user, 60/hour per IP;
+  change-password 10/hour per user. Logout, `/me`, dashboard reads,
+  job status, the conversion catalogue, and both health endpoints are
+  deliberately unlimited.
+- **Tests:** `fakeredis` (test-only) provides the counting Redis;
+  real-Redis integration is skipped without a server and runs in
+  Phase 2's Docker environment.
+
 ## Security rules
 
 - Treat uploads as untrusted: server-side MIME sniffing + extension
   allowlist, size limits, randomised storage filenames (UUID), never the
   original filename as a path, path-traversal protection, no execution of
   uploaded files, no server paths in error responses.
-- Rate limiting per IP + per user; CSRF protection on cookie-based flows;
+- Rate limiting per IP + per user (Stage 4 Phase 1 — see decision (f)
+  above); CSRF protection on cookie-based flows;
   workers run with CPU/memory/time limits and no network access.
 - Secrets only via environment; structured logs never contain file
   contents, tokens, or passwords.

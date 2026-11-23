@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session
 from app.conversions import registry
 from app.core.config import settings
 from app.core.guest import get_or_issue_guest_id, read_guest_id
+from app.core.rate_limit import limit_upload
 from app.core.security import get_optional_user
 from app.core.signing import owner_key_for_job, sign_download
 from app.core.storage import upload_path
@@ -203,6 +204,7 @@ def create_upload(
     options: str | None = Form(None),
     session: Session = Depends(get_session),
     user: User | None = Depends(get_optional_user),
+    _limited: None = Depends(limit_upload),
 ) -> dict:
     """Upload file(s) and start a conversion. Returns the job (202).
 

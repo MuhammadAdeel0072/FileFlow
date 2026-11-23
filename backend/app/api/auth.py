@@ -20,6 +20,14 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.core.config import settings
 from app.core.guest import GUEST_COOKIE_NAME
+from app.core.rate_limit import (
+    limit_forgot_password,
+    limit_login,
+    limit_refresh,
+    limit_register,
+    limit_reset_password,
+    limit_verify_email,
+)
 from app.core.security import get_current_user
 from app.db import get_session
 from app.models import User
@@ -120,7 +128,9 @@ def _auth_error(err: auth_service.AuthError) -> HTTPException:
 
 @router.post("/register", status_code=201)
 def register(
-    body: RegisterRequest, db: DBSession = Depends(get_session)
+    body: RegisterRequest,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_register),
 ) -> dict:
     """Create an account + free subscription, then send the verification
     email (dev: the link is only logged). Duplicate email -> 400."""
@@ -143,7 +153,10 @@ def register(
 
 @router.post("/login", response_model=LoginResponse)
 def login(
-    body: LoginRequest, response: Response, db: DBSession = Depends(get_session)
+    body: LoginRequest,
+    response: Response,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_login),
 ) -> LoginResponse:
     """401 on bad credentials, 403 when the email is not yet verified.
     Sets the ``ff_refresh`` HttpOnly cookie. Also clears any ``ff_guest``
@@ -163,7 +176,10 @@ def login(
 
 @router.post("/refresh", response_model=RefreshResponse)
 def refresh(
-    request: Request, response: Response, db: DBSession = Depends(get_session)
+    request: Request,
+    response: Response,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_refresh),
 ) -> RefreshResponse:
     """Rotate the ``ff_refresh`` cookie; the old cookie is rejected after
     rotation. Missing/invalid cookie -> 401."""
@@ -193,7 +209,9 @@ def logout(
 
 @router.post("/verify-email")
 def verify_email(
-    body: VerifyEmailRequest, db: DBSession = Depends(get_session)
+    body: VerifyEmailRequest,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_verify_email),
 ) -> dict:
     """Single-use verification token; expired/reused/invalid -> 400 with
     one generic message."""
@@ -205,7 +223,9 @@ def verify_email(
 
 @router.post("/forgot-password")
 def forgot_password(
-    body: ForgotPasswordRequest, db: DBSession = Depends(get_session)
+    body: ForgotPasswordRequest,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_forgot_password),
 ) -> dict:
     """Always 200 with the same generic message. A token row + email are
     created only when the account exists and is verified."""
@@ -221,7 +241,9 @@ def forgot_password(
 
 @router.post("/reset-password")
 def reset_password(
-    body: ResetPasswordRequest, db: DBSession = Depends(get_session)
+    body: ResetPasswordRequest,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_reset_password),
 ) -> dict:
     """Single-use reset token; expired/reused/invalid -> 400 generic."""
     user = auth_service.reset_password(db, body.token, body.new_password)

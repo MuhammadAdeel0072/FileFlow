@@ -41,6 +41,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session as DBSession
 
 from app.api.uploads import job_to_dict
+from app.core.rate_limit import limit_change_password
 from app.core.security import get_current_user, hash_password, verify_password
 from app.db import get_session
 from app.models import (
@@ -184,6 +185,7 @@ def change_password(
     body: ChangePasswordRequest,
     user: User = Depends(get_current_user),
     session: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_change_password),
 ) -> dict:
     """Change password: current password must verify (401 if not), the
     new password must be >= 8 characters (400 if not)."""

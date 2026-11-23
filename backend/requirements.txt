@@ -28,3 +28,7 @@ pytesseract>=0.3.13,<1
 # Tests
 httpx>=0.27,<1
 pytest>=8.3,<9
+# fakeredis (with the lua extra, so the rate limiter's Lua script runs
+# in tests): test-only. Provides the in-process Redis the rate limiter
+# counts against when no real server is present. Never a runtime dep.
+fakeredis[lua]>=2.20,<3

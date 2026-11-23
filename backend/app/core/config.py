@@ -52,5 +52,47 @@ class Settings(BaseSettings):
     email_token_ttl_hours: int = 24
     password_reset_token_ttl_minutes: int = 60
 
+    # Rate limiting (Stage 4 Phase 1). Every limit is env-overridable
+    # (e.g. RATE_LIMIT_LOGIN_IP=10). Limits are read at request time,
+    # so tests may override them with monkeypatch and ops with env vars.
+    # rate_limit_enabled exists for tests/ops ONLY — it must NEVER be
+    # False in production: disabling the limiter removes the abuse
+    # protection the rest of the system assumes is present.
+    rate_limit_enabled: bool = True
+    # Trusted reverse proxies (CIDRs). Default: EMPTY — forwarded
+    # headers are never trusted until a properly configured reverse
+    # proxy exists (Anti's decision, 2026-11-23). The limiter then uses
+    # the direct peer IP only.
+    trusted_proxies: list[str] = []
+    rate_limit_redis_prefix: str = "ff:rl:"
+    rate_limit_login_ip: int = 10
+    rate_limit_login_ip_window_seconds: int = 900
+    rate_limit_login_email: int = 5
+    rate_limit_login_email_window_seconds: int = 900
+    rate_limit_register_ip: int = 5
+    rate_limit_register_ip_window_seconds: int = 3600
+    rate_limit_refresh_ip: int = 60
+    rate_limit_refresh_ip_window_seconds: int = 3600
+    rate_limit_forgot_ip: int = 10
+    rate_limit_forgot_ip_window_seconds: int = 3600
+    rate_limit_forgot_email: int = 5
+    rate_limit_forgot_email_window_seconds: int = 3600
+    rate_limit_reset_ip: int = 10
+    rate_limit_reset_ip_window_seconds: int = 3600
+    rate_limit_verify_ip: int = 10
+    rate_limit_verify_ip_window_seconds: int = 3600
+    rate_limit_upload_user: int = 30
+    rate_limit_upload_user_window_seconds: int = 3600
+    rate_limit_upload_guest: int = 10
+    rate_limit_upload_guest_window_seconds: int = 3600
+    rate_limit_upload_ip: int = 60
+    rate_limit_upload_ip_window_seconds: int = 3600
+    rate_limit_download_user: int = 120
+    rate_limit_download_user_window_seconds: int = 3600
+    rate_limit_download_ip: int = 60
+    rate_limit_download_ip_window_seconds: int = 3600
+    rate_limit_change_password_user: int = 10
+    rate_limit_change_password_user_window_seconds: int = 3600
+
 
 settings = Settings()

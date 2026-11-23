@@ -114,6 +114,30 @@ email was sent: set SMTP before any production use.
 - Download links are **signed and expiring**; expired links return an error,
   never a file. Temporary files are cleaned up by a scheduled worker.
 
+## Rate limiting (Stage 4 Phase 1)
+
+Redis-backed fixed-window limits (see `docs/ARCHITECTURE.md` §(f) for
+the full design). Every limited response carries `X-RateLimit-Limit /
+-Remaining / -Reset`; exceeded limits return **429** with `Retry-After`
+and one generic message. If Redis is unavailable, protected endpoints
+return **503** (fail closed) — health endpoints stay up. Only the direct
+peer IP is trusted; `X-Forwarded-For` is ignored until a properly
+configured reverse proxy exists.
+
+| Endpoint | Limit |
+|---|---|
+| Login | 10 / 15 min per IP + 5 / 15 min per email |
+| Register | 5 / hour per IP |
+| Refresh | 60 / hour per IP |
+| Forgot password | 5 / hour per email + 10 / hour per IP |
+| Reset password, verify email | 10 / hour per IP |
+| Upload | 30 / hour per user, 10 / hour per IP (guest), 60 / hour per-IP ceiling |
+| Download | 120 / hour per user, 60 / hour per IP |
+| Change password | 10 / hour per user |
+
+All limits are env-overridable (`RATE_LIMIT_*`); `RATE_LIMIT_ENABLED`
+must never be `false` in production.
+
 ## Security principles
 
 - Uploaded files are treated as untrusted input: server-side MIME and
@@ -129,7 +153,7 @@ email was sent: set SMTP before any production use.
 - 12 converters implemented and tested (PDF merge/split/rotate/compress/
   extract, PDF→TXT, TXT→PDF, image convert/resize/compress, CSV↔Excel).
   PDF→Word, Word/PowerPoint→PDF and PDF→Excel are NOT implemented.
-- No rate limiting yet (any client can hammer the API); guest quotas
+- Rate limiting is implemented (Stage 4 Phase 1, see above); guest quotas
   are best-effort and cookie-based; the access token lives in
   localStorage, so a successful XSS attack on the frontend origin
   could steal it (short-lived, refresh token stays HttpOnly).

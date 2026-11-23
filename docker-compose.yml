@@ -1,7 +1,55 @@
-# FileFlow — Docker Compose (Stage 1: definitions only; not yet run end-to-end)
-# Requires a Docker host. In the staging VM Docker is NOT installed, so this
-# file is YAML-validated only until run where Docker is available.
+# FileFlow — Docker Compose (Stage 4 Phase 2)
+#
+# Services: db (Postgres), redis, migrate (Alembic gate), backend
+# (FastAPI), worker (Celery), beat (Celery beat — hourly retention
+# cleanup), frontend (Next.js standalone).
+#
+# MIGRATION GATE: the `migrate` service runs `alembic upgrade head`
+# and backend/worker/beat only start after it exits successfully
+# (depends_on: service_completed_successfully). A migration failure
+# BLOCKS the stack — it is never silently ignored. Check it with:
+#   docker compose logs migrate
+#   docker compose exec backend alembic current   # expect 0002_stage3_auth
+#
+# FRESH vs PRE-EXISTING VOLUMES: on a fresh volume, `upgrade head`
+# creates every table from the migration chain. On a volume whose
+# tables were created by the app's create_all bootstrap WITHOUT an
+# alembic_version row, `upgrade head` FAILS (it tries to create tables
+# that already exist). Recovery is one of:
+#   docker compose exec backend alembic stamp head   # adopt the schema as-is
+#   docker compose down -v                           # fresh volume (DATA LOSS)
+# The backend's init_db() create_all is a no-op safety net on a
+# migrated database; migrations own the schema.
+#
+# FRONTEND / BACKEND COMMUNICATION: the browser talks to the backend
+# directly at NEXT_PUBLIC_API_URL (default http://localhost:8000).
+# That value is the BROWSER's address, baked into the client bundle
+# at build time via the frontend build arg — it is NOT a
+# container-network address. CORS_ORIGINS must list the browser's
+# frontend origin (default http://localhost:3000).
+#
+# RATE LIMITING (Stage 4 Phase 1): ON in Compose, backed by the same
+# Redis. TRUSTED_PROXIES is deliberately NOT set anywhere here — no
+# reverse proxy is configured, so the limiter uses the direct peer IP
+# only and forwarded headers are never trusted (Anti's decision).
+#
+# CELERY: eager mode is forced OFF in Compose (CELERY_TASK_ALWAYS_EAGER
+# is set explicitly), so conversions always go through Redis + the
+# worker — the live queue path, not the in-process test path.
 name: fileflow
+
+# Shared backend/worker/beat environment. One definition, used by all
+# three so their configuration can never drift apart.
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  CELERY_TASK_ALWAYS_EAGER: "false"
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-generate-a-random-64-char-secret}
+  STORAGE_PATH: /data/storage
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 services:
   db:
@@ -35,18 +83,27 @@ services:
       retries: 10
     restart: unless-stopped
 
+  migrate:
+    build:
+      context: ./backend
+    # Migration gate: applies the full Alembic chain (0001 -> 0002)
+    # and exits 0 only on success. Backend/worker/beat wait for it.
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
+    depends_on:
+      db:
+        condition: service_healthy
+    # No restart: a failed migration must stay failed and visible,
+    # not loop forever.
+    restart: "no"
+
   backend:
     build:
       context: ./backend
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      <<: *backend-env
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-generate-a-random-64-char-secret}
-      ENVIRONMENT: ${ENVIRONMENT:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -56,6 +113,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s
@@ -68,13 +127,7 @@ services:
       context: ./backend
     # Stage 2: real Celery worker (app.workers.celery_app).
     command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info"]
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
-      ENVIRONMENT: ${ENVIRONMENT:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    environment: *backend-env
     volumes:
       - fileflow_storage:/data/storage
     depends_on:
@@ -82,20 +135,47 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       backend:
         condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: ./backend
+    # Celery beat — hourly retention cleanup (fileflow.cleanup_expired,
+    # scheduled in app/workers/celery_app.py). Shares the storage
+    # volume so the sweep can delete expired files.
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=info"]
+    environment: *backend-env
+    volumes:
+      - fileflow_storage:/data/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   frontend:
     build:
       context: ./frontend
-    environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      args:
+        # The BROWSER's backend address, baked in at build time.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: unless-stopped
 
 volumes:

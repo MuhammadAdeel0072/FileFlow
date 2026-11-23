@@ -3,16 +3,15 @@
 FileFlow is an online document and file conversion SaaS: upload a file, pick an
 output format, convert, download. No desktop software to install.
 
-> **Stage 3 status (2026-11-23): auth, ownership, quotas and dashboard
-> are implemented and tested (87 backend tests).** Registration/login
-> with email verification, refresh-token rotation, owner/guest/legacy
-> job ownership, monthly quotas (free 10/month, Pro unlimited) enforced
-> at upload and consumed only on successful conversion, signed
-> owner-bound download links, dashboard + history + account APIs, and
-> the Stage 3 frontend (auth pages, dashboard, history, settings) are
-> all in place. Docker Compose and the live Redis queue have not been
-> run in this VM (no Docker/Redis here) — see `docs/PLAN.md` for the
-> staged roadmap. No live payments: Stripe is still a placeholder.
+> **Stage 4 Phase 2 status (2026-11-23): Docker Compose is ready for
+> the live run.** Six services (Postgres, Redis, migrate gate, backend,
+> Celery worker, Celery beat, Next.js frontend — see below), a
+> production-appropriate frontend Dockerfile, non-root containers,
+> `.dockerignore` files, a full `.env.example`, and gated live-stack
+> integration tests are in place. Compose and the live Redis queue have
+> still not been RUN (no Docker/Redis in this VM) — the live run happens
+> on a Docker host; see "Running with Docker Compose" below. No live
+> payments: Stripe is still a placeholder.
 
 ## Stack
 
@@ -35,6 +34,40 @@ docker compose up --build
 - Frontend: http://localhost:3000
 - Backend API: http://localhost:8000 — health at `GET /health` and `GET /api/health`
 - PostgreSQL: localhost:5432 · Redis: localhost:6379
+
+## Running with Docker Compose (Stage 4 Phase 2)
+
+Six services: `db` (Postgres 16), `redis` (Redis 7), `migrate`
+(Alembic gate), `backend` (FastAPI), `worker` (Celery), `beat`
+(Celery beat — hourly retention cleanup), `frontend` (Next.js
+standalone). Backend, worker and beat share one environment
+definition, so their configuration cannot drift apart, and they
+share the `fileflow_storage` volume for uploads/outputs.
+
+- **Migration gate:** `migrate` runs `alembic upgrade head` and the
+  backend/worker/beat only start after it exits successfully. A
+  migration failure blocks the stack — it is never silently ignored.
+  Verify with `docker compose exec backend alembic current`
+  (expect `0002_stage3_auth`). On a volume whose tables were created
+  by the app's `create_all` bootstrap without an `alembic_version`
+  row, `upgrade head` fails; recover with
+  `docker compose exec backend alembic stamp head` or a fresh volume
+  (`docker compose down -v` — data loss).
+- **Frontend ↔ backend:** the browser calls the backend directly at
+  `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`), baked into
+  the client bundle at build time. That is the *browser's* address,
+  not a container-network address.
+- **Celery:** eager mode is forced off in Compose, so conversions
+  always go through Redis + the worker. The hourly cleanup sweep runs
+  via `beat` (`fileflow.cleanup_expired`).
+- **Rate limiting:** on, backed by the same Redis; direct peer IP
+  only — `TRUSTED_PROXIES` is deliberately unset in Compose.
+- **Verification on the Docker host:** run the gated live-stack tests
+  inside the backend container (see `backend/tests/
+  test_integration_live_stack.py` and the Phase 2 Windows commands):
+  health, migration version, a full register → login → upload →
+  worker conversion → download journey, and a real-Redis rate-limit
+  check. In this VM those tests skip (no Docker/Redis here).
 
 ## Local development (without Docker)
 
@@ -159,8 +192,9 @@ must never be `false` in production.
   could steal it (short-lived, refresh token stays HttpOnly).
 - No virus scanning of uploads.
 - Celery runs in eager mode in tests; the live Redis queue and Docker
-  Compose have NOT been run in this VM (no Docker/Redis installed) —
-  YAML-validated only until run on a Docker host.
+  Compose are ready for the Docker-host run (Stage 4 Phase 2) but have
+  NOT been run in this VM (no Docker/Redis installed) — the gated
+  live-stack tests skip here and run on Windows Docker Desktop.
 - LibreOffice-dependent conversions (Word/PowerPoint → PDF) and `pdf2docx`
   (PDF → Word) are **deferred** to a later stage with explicit limitations;
   they will never be faked with a misleading approximation.
@@ -170,9 +204,9 @@ must never be `false` in production.
 ## Repository layout
 
 ```
-backend/    FastAPI app (app/, tests/, Dockerfile, requirements.txt)
-frontend/   Next.js app (app/, components/, lib/)
+backend/    FastAPI app (app/, tests/, Dockerfile, .dockerignore, requirements.txt)
+frontend/   Next.js app (app/, components/, lib/, Dockerfile, .dockerignore)
 docs/       ARCHITECTURE.md, PLAN.md
-docker-compose.yml
+docker-compose.yml   # db, redis, migrate, backend, worker, beat, frontend
 .env.example
 ```

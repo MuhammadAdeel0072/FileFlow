@@ -183,6 +183,51 @@ upgrade is immediate with proration handled by Stripe.
   real-Redis integration is skipped without a server and runs in
   Phase 2's Docker environment.
 
+### (g) Docker Compose — migration gate, shared env, non-root (Stage 4 Phase 2)
+
+- **Services (7):** `db` (Postgres 16), `redis`
+  (Redis 7, append-only), `migrate` (Alembic gate), `backend`
+  (FastAPI/uvicorn), `worker` (Celery), `beat` (Celery beat),
+  `frontend` (Next.js standalone). Backend, worker and beat share one
+  Compose env anchor (`x-backend-env`), so their configuration cannot
+  drift apart; all three mount the `fileflow_storage` volume.
+- **Migration gate:** `migrate` runs `alembic upgrade head` and
+  backend/worker/beat depend on it with
+  `service_completed_successfully` — a migration failure blocks the
+  stack and stays visible (restart: "no"), never silently ignored.
+  The backend's `init_db()` `create_all` is a no-op safety net on a
+  migrated database; migrations own the schema. Fresh-volume vs
+  pre-existing-volume behaviour (create_all without an
+  `alembic_version` row makes `upgrade head` fail; recovery is
+  `alembic stamp head` or a fresh volume) is documented in
+  `docker-compose.yml` and the README.
+- **Frontend image:** multi-stage `node:20-alpine` build with
+  `output: 'standalone'`; the runner serves `server.js` as a non-root
+  user with no source or dev dependencies. `NEXT_PUBLIC_API_URL` is a
+  build arg holding the *browser's* backend address
+  (default `http://localhost:8000`), baked into the client bundle.
+- **Backend image:** `python:3.12-slim`, tesseract + curl, runs as a
+  non-root `app` user; `/data/storage` is created and chowned at
+  build time so the volume stays writable. Tests ship in the image
+  on purpose (in-container `pytest` for Phase 2 verification).
+  `.dockerignore` files keep `.venv`, `__pycache__`, `node_modules`,
+  `.next`, `.env`, databases and storage out of both images.
+- **Celery beat:** the hourly `fileflow.cleanup_expired` sweep is
+  scheduled in `celery_app.conf.beat_schedule` (code, not a database),
+  so a fresh beat container picks it up with no setup. Eager mode is
+  forced off in Compose (`CELERY_TASK_ALWAYS_EAGER=false` in the
+  service environment, which overrides any `.env` value), so the live
+  queue is the only conversion path.
+- **Rate limiting in Compose:** on, same Redis, direct peer IP only.
+  `TRUSTED_PROXIES` is deliberately unset — no reverse proxy is
+  configured, so forwarded headers are never trusted.
+- **Verification:** `backend/tests/test_integration_live_stack.py`
+  is gated (`FF_TEST_LIVE_STACK=1` + reachable Redis + reachable
+  backend + `FF_TEST_PG_DSN` for the DB-backed checks) and SKIPS
+  without infrastructure. It covers health, the Alembic version at
+  head, a full register → verify → login → upload → real-worker
+  conversion → download journey, and a real-Redis rate-limit check.
+
 ## Security rules
 
 - Treat uploads as untrusted: server-side MIME sniffing + extension

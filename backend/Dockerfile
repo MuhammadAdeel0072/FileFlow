@@ -1,4 +1,10 @@
 # FileFlow backend — FastAPI
+#
+# Runs as a non-root user (`app`). The storage volume (/data/storage)
+# is created and chowned at build time so the non-root user can write
+# uploads/outputs into the named volume Compose mounts there.
+# Tests ship in the image on purpose: the Phase 2 verification runs
+# `docker compose exec backend python -m pytest tests/ -q`.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -9,14 +15,19 @@ WORKDIR /app
 
 # System deps: tesseract binary for OCR; LibreOffice is intentionally NOT
 # installed in Stage 1 (LibreOffice-dependent converters are deferred).
+# curl is used by the Compose healthcheck path (python urllib).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r app && useradd -r -g app -d /app app \
+    && mkdir -p /data/storage && chown -R app:app /app /data/storage
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=app:app . .
+
+USER app
 
 EXPOSE 8000
 

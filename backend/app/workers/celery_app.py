@@ -7,6 +7,10 @@ is identical either way, so eager mode verifies the real task logic.
 Live deployments must leave eager mode off; the queue is then the only
 path to conversion, and that live-queue run is still outstanding (no
 Redis/Docker in this VM).
+
+The beat schedule (hourly retention cleanup) is defined in
+``celery_app.conf.beat_schedule`` and runs in the Compose ``beat``
+service (Stage 4 Phase 2).
 """
 
 from __future__ import annotations
@@ -34,7 +38,18 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_time_limit=300,  # 5-minute hard limit per conversion
     task_soft_time_limit=240,
+    # Beat schedule (Stage 4 Phase 2): the retention cleanup sweep
+    # runs hourly in the Compose `beat` service. The schedule lives in
+    # code, not in a database, so a fresh beat container picks it up
+    # with no extra setup.
+    beat_schedule={
+        "cleanup-expired-files": {
+            "task": "fileflow.cleanup_expired",
+            "schedule": 3600.0,  # every hour
+        },
+    },
 )
 
 # Importing tasks registers them on this app.
 from app.workers import tasks  # noqa: E402,F401
+from app.workers import cleanup  # noqa: E402,F401  (registers fileflow.cleanup_expired)

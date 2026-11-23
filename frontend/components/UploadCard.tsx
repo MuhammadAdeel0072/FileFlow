@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Download, Loader2, UploadCloud, XCircle } from "lucide-react";
 import { implementedTools, type ImplementedTool } from "@/lib/tools";
+import { getAccessToken } from "@/lib/auth";
+import { getMe, downloadFile } from "@/lib/api";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -44,7 +46,10 @@ function statusLabel(status: string): string {
 }
 
 /**
- * UploadCard — Stage 2: wired to the real API.
+ * UploadCard — Stage 2: wired to the real API. Stage 3: upload + poll
+ * fetches send credentials:"include" and a Bearer token when one is stored,
+ * so signed-in users' conversions count against their account; guests keep
+ * working exactly as before.
  *
  * Flow: pick a conversion → choose file(s) → POST /api/uploads →
  * poll GET /api/jobs/{id} → completed shows the real output filename,
@@ -62,8 +67,28 @@ export default function UploadCard() {
   const [stage, setStage] = useState<Stage>("idle");
   const [job, setJob] = useState<JobState | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [planSlug, setPlanSlug] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Signed-in users see their own plan limit; guests (or a failed lookup)
+  // see the Free guest line. Failure is silent by design.
+  useEffect(() => {
+    if (!getAccessToken()) return;
+    let cancelled = false;
+    getMe()
+      .then((me) => {
+        if (!cancelled) setPlanSlug(typeof me.plan === "string" ? me.plan : null);
+      })
+      .catch(() => {
+        /* fail silently to the guest line */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -92,7 +117,11 @@ export default function UploadCard() {
 
   async function pollJob(jobId: string) {
     try {
-      const res = await fetch(`${API_URL}/api/jobs/${jobId}`);
+      const token = getAccessToken();
+      const res = await fetch(`${API_URL}/api/jobs/${jobId}`, {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       if (!res.ok) throw new Error("Could not check the conversion status.");
       const data: JobState = await res.json();
       if (data.status === "completed") {
@@ -136,7 +165,13 @@ export default function UploadCard() {
     if (Object.keys(options).length > 0) form.append("options", JSON.stringify(options));
     let res: Response;
     try {
-      res = await fetch(`${API_URL}/api/uploads`, { method: "POST", body: form });
+      const token = getAccessToken();
+      res = await fetch(`${API_URL}/api/uploads`, {
+        method: "POST",
+        body: form,
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
     } catch {
       setError("Could not reach the FileFlow server. Is the backend running?");
       setStage("failed");
@@ -176,8 +211,28 @@ export default function UploadCard() {
     setFiles([]);
     setJob(null);
     setError(null);
+    setDownloading(false);
+    setDownloadError(null);
     setStage("idle");
     setOptionValues({});
+  }
+
+  // Authenticated fetch (Bearer when signed in, ff_guest cookie for
+  // guests) — never a plain <a>: a copied URL must not let an anonymous
+  // person download a user-owned file.
+  async function handleDownload() {
+    if (!job?.download_url || downloading) return;
+    setDownloading(true);
+    setDownloadError(null);
+    try {
+      await downloadFile(job.download_url, job.output_filename ?? "converted");
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error ? err.message : "Download unavailable.",
+      );
+    } finally {
+      setDownloading(false);
+    }
   }
 
   const busy = stage === "uploading" || stage === "processing";
@@ -209,7 +264,9 @@ export default function UploadCard() {
         Drag and drop your file here
       </p>
       <p className="mt-1 text-sm text-ink-500">
-        Free plan: up to 25 MB per file · Files are deleted after 24 hours
+        {planSlug?.toLowerCase() === "pro"
+          ? "Pro: up to 100 MB per file · Files are deleted after 7 days"
+          : "Free plan: up to 25 MB per file · Files are deleted after 24 hours"}
       </p>
 
       {/* Conversion picker */}
@@ -367,14 +424,15 @@ export default function UploadCard() {
             Download link expires after 60 minutes; the file is deleted after 24 hours.
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-3">
-            <a
-              href={`${API_URL}${job.download_url}`}
-              download
-              className="inline-flex items-center gap-2 rounded-lg bg-brand-600 px-5 py-3 text-sm font-medium text-white hover:bg-brand-700"
+            <button
+              type="button"
+              onClick={handleDownload}
+              disabled={downloading}
+              className="inline-flex items-center gap-2 rounded-lg bg-brand-600 px-5 py-3 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
-              Download
-            </a>
+              {downloading ? "Downloading…" : "Download"}
+            </button>
             <button
               type="button"
               onClick={reset}
@@ -383,6 +441,11 @@ export default function UploadCard() {
               Convert Another File
             </button>
           </div>
+          {downloadError && (
+            <p className="mt-3 text-xs text-red-700" role="alert">
+              {downloadError}
+            </p>
+          )}
         </div>
       )}
 

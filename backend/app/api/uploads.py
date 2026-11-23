@@ -8,6 +8,16 @@ processing the UI shows an indeterminate indicator — this API never
 invents a progress percentage.
 ``GET /api/conversions`` — the registry catalogue, so clients only ever
 offer conversions the backend can actually perform.
+
+Stage 3 (part C) — ownership + quotas: uploads resolve the requester
+(``get_optional_user``) into an authed owner (``user_id``, plan limits,
+priority queue for Pro, 7-day retention) or a guest (``guest_id`` from
+the ``ff_guest`` cookie, issued on first upload, free limits, 24-hour
+retention). Quota is checked BEFORE any file is stored (403 when the
+month's conversions are used up); the job stores its owner, and the
+conversion is enqueued on the matching queue. ``GET /api/jobs/{id}``
+only answers the job's owner (or anyone, for pre-Stage-3 legacy jobs
+with no owner at all); everyone else gets the same generic 404.
 """
 
 from __future__ import annotations
@@ -16,16 +26,28 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from sqlalchemy.orm import Session
 
 from app.conversions import registry
 from app.core.config import settings
-from app.core.signing import sign_download
+from app.core.guest import get_or_issue_guest_id, read_guest_id
+from app.core.security import get_optional_user
+from app.core.signing import owner_key_for_job, sign_download
 from app.core.storage import upload_path
 from app.core.validation import ValidationError, validate_file
 from app.db import get_session
-from app.models import ConversionJob, ConvertedFile, UploadedFile
+from app.models import ConversionJob, ConvertedFile, Plan, UploadedFile, User
+from app.services.usage import check_quota
 from app.workers.tasks import run_conversion
 
 router = APIRouter(tags=["uploads"])
@@ -122,7 +144,11 @@ def job_to_dict(job: ConversionJob, session: Session) -> dict:
             .first()
         )
         if converted is not None and job.expires_at and job.expires_at > _utcnow():
-            token = sign_download(job.id, converted.stored_filename)
+            # Owner-bound token: only the job's owner key verifies (see
+            # api.downloads). Legacy jobs mint a "legacy" token.
+            token = sign_download(
+                job.id, converted.stored_filename, owner_key_for_job(job)
+            )
             download_url = f"/api/downloads/{token}"
     return {
         "job_id": job.id,
@@ -157,15 +183,34 @@ def list_conversions() -> dict:
     }
 
 
+# Quota-exhausted uploads are refused with 403 (not 429): the limit is
+# a plan rule, not a rate limit, and the message tells the user exactly
+# what to do about it. The same message is used by the worker when the
+# limit is hit between the upload check and completion.
+_QUOTA_EXHAUSTED_MSG = (
+    "You've used all 10 free conversions this month. "
+    "Upgrade to Pro for unlimited conversions."
+)
+
+
 @router.post("/api/uploads", status_code=202)
 def create_upload(
+    request: Request,
+    response: Response,
     files: list[UploadFile] = File(...),
     conversion: str = Form(...),
     output_format: str | None = Form(None),
     options: str | None = Form(None),
     session: Session = Depends(get_session),
+    user: User | None = Depends(get_optional_user),
 ) -> dict:
-    """Upload file(s) and start a conversion. Returns the job (202)."""
+    """Upload file(s) and start a conversion. Returns the job (202).
+
+    Ownership: an authenticated user owns the job (plan size limit,
+    priority queue for Pro); anyone else is a guest, identified by the
+    ``ff_guest`` cookie (issued here on first upload). Quota is checked
+    before any file is stored — an exhausted month is a 403.
+    """
     conv = registry.get(conversion)
     if conv is None:
         raise HTTPException(status_code=400, detail="Unknown conversion.")
@@ -207,7 +252,40 @@ def create_upload(
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    max_size = settings.max_file_size_free_mb * 1024 * 1024
+    # --- Ownership + quota (before any file is read or stored) --------
+    # Authed: plan limits from the plan row (free 25 MB / pro 100 MB),
+    # priority queue for Pro. Guest: free limits, 25 MB, standard queue.
+    # The guest cookie is issued on the response when there is none.
+    owner_user_id: str | None = None
+    owner_guest_id: str | None = None
+    priority = "standard"
+    if user is not None:
+        from app.services.auth import get_user_plan_slug
+
+        owner_user_id = user.id
+        plan_slug = get_user_plan_slug(session, user)
+        plan = session.get(Plan, plan_slug)
+        if plan is not None:
+            max_size_mb = plan.max_file_size_mb
+            priority = "priority" if plan.priority_queue else "standard"
+        else:  # plan rows missing (Alembic-only DB): seeded defaults
+            max_size_mb = 100 if plan_slug == "pro" else 25
+            priority = "priority" if plan_slug == "pro" else "standard"
+        retention = timedelta(days=settings.authed_retention_days)
+    else:
+        owner_guest_id = get_or_issue_guest_id(request, response)
+        # Guest size limit honours the config knob (the oversize test
+        # monkeypatches it); it equals the free plan's 25 MB by default.
+        max_size_mb = settings.max_file_size_free_mb
+        retention = timedelta(hours=settings.guest_retention_hours)
+    max_size = max_size_mb * 1024 * 1024
+
+    allowed, _remaining, _limit, _plan_slug = check_quota(
+        session, user, owner_guest_id
+    )
+    if not allowed:
+        raise HTTPException(status_code=403, detail=_QUOTA_EXHAUSTED_MSG)
+
     # Read + validate every file BEFORE storing anything.
     payloads: list[tuple[str, str, bytes, str]] = []
     for upload in files:
@@ -223,8 +301,11 @@ def create_upload(
             (filename, ext, contents, upload.content_type or "application/octet-stream")
         )
 
-    expires_at = _utcnow() + timedelta(hours=settings.guest_retention_hours)
+    expires_at = _utcnow() + retention
     job = ConversionJob(
+        user_id=owner_user_id,
+        guest_id=owner_guest_id,
+        priority=priority,
         conversion_name=conversion,
         input_format=payloads[0][1],
         output_format=out_ext,
@@ -260,16 +341,41 @@ def create_upload(
             status_code=500, detail="The upload could not be saved. Please try again."
         ) from None
 
-    # Enqueue (eager mode in tests runs it inline and completes the job).
-    run_conversion.delay(job.id)
+    # Enqueue on the matching queue (eager mode in tests runs it inline
+    # and completes the job, exactly as before).
+    run_conversion.apply_async(
+        args=[job.id],
+        queue="priority" if job.priority == "priority" else "default",
+    )
     session.refresh(job)
     return job_to_dict(job, session)
 
 
 @router.get("/api/jobs/{job_id}")
-def get_job(job_id: str, session: Session = Depends(get_session)) -> dict:
-    """Honest job status (no invented progress percentages)."""
+def get_job(
+    job_id: str,
+    request: Request,
+    session: Session = Depends(get_session),
+    user: User | None = Depends(get_optional_user),
+) -> dict:
+    """Honest job status (no invented progress percentages).
+
+    Access rule — the job answers only to its owner, and every denial
+    is the same generic 404 (never a 403, so job existence is not
+    leaked): the owning user (Bearer id matches ``user_id``), the
+    owning guest (``ff_guest`` cookie matches ``guest_id``), or anyone
+    for a legacy job (both ids null — pre-Stage-3 rows, which never had
+    an owner). Unauthenticated + no matching guest cookie + non-legacy
+    job -> 404.
+    """
     job = session.get(ConversionJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
-    return job_to_dict(job, session)
+    if job.user_id is None and job.guest_id is None:
+        return job_to_dict(job, session)  # legacy job: no owner to check
+    if user is not None and job.user_id is not None and user.id == job.user_id:
+        return job_to_dict(job, session)
+    guest_id = read_guest_id(request)
+    if guest_id is not None and job.guest_id is not None and guest_id == job.guest_id:
+        return job_to_dict(job, session)
+    raise HTTPException(status_code=404, detail="Job not found.")

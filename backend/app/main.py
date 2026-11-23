@@ -10,7 +10,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import downloads, uploads
+from app.api import auth, dashboard, downloads, uploads
 from app.conversions import register_all  # noqa: F401  (registers converters)
 from app.core.config import settings
 from app.core.logging import configure_logging
@@ -44,6 +44,8 @@ app.add_middleware(
 
 app.include_router(uploads.router)
 app.include_router(downloads.router)
+app.include_router(auth.router)
+app.include_router(dashboard.router)
 
 
 @app.get("/health", tags=["health"])

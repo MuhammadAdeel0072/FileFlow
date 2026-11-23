@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.core.storage import friendly_output_filename, output_path, stored_file_path
 from app.db import SessionLocal
 from app.models import ConversionJob, ConvertedFile
+from app.services.usage import consume_quota_on_completion
 from app.workers.celery_app import celery_app
 
 
@@ -83,6 +84,26 @@ def run_conversion(self, job_id: str) -> str:
             ) from None
 
         size = out.stat().st_size
+        # Quota is consumed ONLY on success, and only here — failed
+        # conversions (the except paths below) never consume quota.
+        # consume_quota_on_completion atomically increments the owner's
+        # monthly counter (conditional UPDATE, so racing completions
+        # cannot exceed the limit). False means the limit was reached
+        # between the upload-time check and completion: drop the output
+        # and fail the job with the quota error instead of completing it.
+        if not consume_quota_on_completion(session, job):
+            try:
+                out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            job.status = "failed"
+            job.error_message = (
+                "The plan limit was reached before this conversion "
+                "finished. Upgrade to Pro for unlimited conversions."
+            )
+            job.completed_at = _utcnow()
+            session.commit()
+            return "failed_quota"
         converted = ConvertedFile(
             job_id=job.id,
             stored_filename=out.name,

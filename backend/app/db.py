@@ -42,6 +42,16 @@ def init_db() -> None:
     from app import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    # Seed the plan catalogue (idempotent upsert of free/pro). Imported
+    # lazily to avoid a cycle: services.auth imports app.models.
+    from app.services.auth import seed_plans
+
+    session = SessionLocal()
+    try:
+        seed_plans(session)
+        session.commit()
+    finally:
+        session.close()
 
 
 def get_session():

@@ -40,5 +40,17 @@ class Settings(BaseSettings):
     # worker then consumes from Redis. Never enabled in production.
     celery_task_always_eager: bool = False
 
+    # Email (Stage 3 auth). No real secrets anywhere: defaults are empty /
+    # local-only. When mail_smtp_host is empty, development logs the link
+    # (DevLogMailer) and production refuses to send (see services.mailer).
+    frontend_url: str = "http://localhost:3000"
+    mail_smtp_host: str = ""
+    mail_smtp_port: int = 587
+    mail_smtp_user: str = ""
+    mail_smtp_password: str = ""
+    mail_from: str = "noreply@fileflow.local"
+    email_token_ttl_hours: int = 24
+    password_reset_token_ttl_minutes: int = 60
+
 
 settings = Settings()

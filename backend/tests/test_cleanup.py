@@ -24,6 +24,10 @@ def _future() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=23)
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _seed_file(session: Session, job_id: str, kind: str, expires, name: str) -> Path:
     root = storage_root()
     directory = root / kind / job_id
@@ -90,3 +94,50 @@ def test_sweep_keeps_unexpired_files(db_session: Session) -> None:
     assert result["rows_removed"] == 0
     assert fresh.exists()
     assert db_session.query(ConvertedFile).count() == 1
+
+
+def test_sweep_removes_soft_deleted_users_files(db_session: Session) -> None:
+    """Stage 3: a soft-deleted user's files are swept even though their
+    retention timestamp has not passed yet; a live user's fresh files
+    survive the same sweep."""
+    from app.core.security import hash_password
+    from app.models import User
+
+    deleted_user = User(
+        email="gone@example.com",
+        password_hash=hash_password("password-123"),
+        deleted_at=_utcnow(),
+    )
+    live_user = User(
+        email="alive@example.com",
+        password_hash=hash_password("password-123"),
+    )
+    db_session.add_all([deleted_user, live_user])
+    db_session.commit()
+    job_gone = ConversionJob(
+        user_id=deleted_user.id,
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="completed",
+    )
+    job_live = ConversionJob(
+        user_id=live_user.id,
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="completed",
+    )
+    db_session.add_all([job_gone, job_live])
+    db_session.commit()
+    gone_out = _seed_file(db_session, job_gone.id, "outputs", _future(), "gone.pdf")
+    live_out = _seed_file(db_session, job_live.id, "outputs", _future(), "live.pdf")
+    db_session.commit()
+
+    result = sweep_expired(db_session)
+    assert result["rows_removed"] == 1
+    assert not gone_out.exists()
+    assert live_out.exists()
+    assert db_session.query(ConvertedFile).count() == 1
+    # The job rows themselves are kept (history/audit).
+    assert db_session.get(ConversionJob, job_gone.id) is not None

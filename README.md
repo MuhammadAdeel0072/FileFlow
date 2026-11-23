@@ -3,14 +3,16 @@
 FileFlow is an online document and file conversion SaaS: upload a file, pick an
 output format, convert, download. No desktop software to install.
 
-> **Stage 2 status (2026-11-23): first real conversions work.** Uploads,
-> server-side validation, Celery background conversion, signed expiring
-> downloads and retention cleanup are implemented and tested (39 backend
-> tests). Working converters: PDF merge/split/rotate/compress/extract,
-> PDF→TXT, TXT→PDF, image convert/resize/compress, CSV↔Excel. Auth,
-> quotas, dashboard and subscriptions are NOT implemented yet (Stage 3).
-> Docker Compose and the live Redis queue have not been run in this VM
-> (no Docker/Redis here) — see `docs/PLAN.md` for the staged roadmap.
+> **Stage 3 status (2026-11-23): auth, ownership, quotas and dashboard
+> are implemented and tested (87 backend tests).** Registration/login
+> with email verification, refresh-token rotation, owner/guest/legacy
+> job ownership, monthly quotas (free 10/month, Pro unlimited) enforced
+> at upload and consumed only on successful conversion, signed
+> owner-bound download links, dashboard + history + account APIs, and
+> the Stage 3 frontend (auth pages, dashboard, history, settings) are
+> all in place. Docker Compose and the live Redis queue have not been
+> run in this VM (no Docker/Redis here) — see `docs/PLAN.md` for the
+> staged roadmap. No live payments: Stripe is still a placeholder.
 
 ## Stack
 
@@ -61,8 +63,49 @@ Backend tests: `python -m pytest tests/` (from `backend/`).
 | History | Basic | Extended |
 | Batch processing | — | Where supported |
 
-Quotas are enforced **server-side** with an atomic DB transaction
-(row-level decrement); frontend plan information is never trusted.
+Quotas are enforced **server-side** with a conditional atomic DB
+update (`SET conversions_used = conversions_used + 1 ... AND
+conversions_used < :limit`); frontend plan information is never
+trusted. Quota is checked at upload (403 when the month is used up)
+and consumed only when a conversion actually succeeds — failed
+conversions never consume quota, and racing completions can never push
+usage past the limit. Usage periods are calendar months; Pro's limit
+of 0 means unlimited. Guests get the same free 10/month, keyed by
+their `ff_guest` cookie (best-effort: clearing cookies resets it).
+
+## Ownership model (Stage 3)
+
+- **User jobs** (`user_id` set): only the owning user may read the job
+  status. Downloading requires BOTH a valid signed token AND an
+  authenticated session belonging to the owner — an anonymous request
+  holding a genuine signed link gets a generic 404, and so does any
+  other user (another user's Bearer token, or any guest cookie). A
+  copied download URL can never let an anonymous person download a
+  user's file. The frontend downloads via an authenticated fetch, not
+  a plain `<a>` link, for exactly this reason.
+- **Guest jobs** (`guest_id` set): only the matching `ff_guest` cookie
+  may read the job or download the file; no cookie, a different
+  guest's cookie, or a Bearer token all get 404. Guest links are
+  session-bound by design.
+- **Legacy jobs** (both ids null, pre-Stage-3 rows): anyone holding a
+  valid legacy download token may download them, exactly as in Stage 2.
+- Download tokens are owner-bound (`u:<user_id>` / `g:<guest_id>` /
+  `legacy` in the signed payload); a valid signature with the wrong
+  owner key is refused. Pre-Stage-3 3-part tokens still verify as
+  `legacy`.
+- Verification/reset links point at the real frontend pages
+  `/auth/verify-email` and `/auth/reset-password` (fixed in Stage 3 —
+  the earlier `/verify-email` / `/reset-password` paths never existed).
+
+## Email (mailer honesty)
+
+No real email is sent unless SMTP is configured (`MAIL_SMTP_HOST`
+etc.). Without SMTP, development only **logs** the verification/reset
+link at WARNING, clearly labelled `DEV-ONLY — no email sent`; the API
+still answers "Check your email for a verification link" because the
+account was created — but no email actually went out. In production
+with no SMTP configured, sending raises instead of pretending an
+email was sent: set SMTP before any production use.
 
 ## Retention policy (decided)
 
@@ -81,12 +124,16 @@ Quotas are enforced **server-side** with an atomic DB transaction
 - Secrets live in environment variables / `.env` (never committed).
 - No end-to-end encryption is claimed — files are processed server-side.
 
-## Known limits (Stage 2)
+## Known limits (Stage 3)
 
 - 12 converters implemented and tested (PDF merge/split/rotate/compress/
   extract, PDF→TXT, TXT→PDF, image convert/resize/compress, CSV↔Excel).
   PDF→Word, Word/PowerPoint→PDF and PDF→Excel are NOT implemented.
-- No auth, quotas, dashboard or subscriptions yet (Stage 3).
+- No rate limiting yet (any client can hammer the API); guest quotas
+  are best-effort and cookie-based; the access token lives in
+  localStorage, so a successful XSS attack on the frontend origin
+  could steal it (short-lived, refresh token stays HttpOnly).
+- No virus scanning of uploads.
 - Celery runs in eager mode in tests; the live Redis queue and Docker
   Compose have NOT been run in this VM (no Docker/Redis installed) —
   YAML-validated only until run on a Docker host.

@@ -12,8 +12,10 @@ Rules enforced here (the API layer only attaches the dependencies):
   Fixed window (not sliding) is a deliberate choice: these limits are
   abuse ceilings, not billing, and the known boundary-burst caveat (up
   to 2x the limit across a window edge) is acceptable for that purpose.
-- Fail closed: any Redis ``ConnectionError`` / ``TimeoutError`` raises
-  HTTP 503 (never a silent pass-through, never an in-memory fallback).
+- Fail closed: any Redis failure raises HTTP 503 (never a silent
+  pass-through, never an in-memory fallback). Any ``redis.RedisError``
+  (connection, timeout, or other Redis failures — not just the two
+  subclasses) fails closed.
   Health endpoints do not use the limiter, so liveness probes still
   answer during a Redis outage.
 - IP identification: the direct peer IP (``request.client.host``)
@@ -175,7 +177,11 @@ def _check_once(scope: str, identifier: str, limit: int, window: int) -> _Bucket
     key = f"{settings.rate_limit_redis_prefix}{scope}:{identifier}:{window_epoch}"
     try:
         count = int(get_client().eval(_RATE_LIMIT_LUA, 1, key, window))
-    except (redis.ConnectionError, redis.TimeoutError) as exc:
+    except redis.RedisError as exc:
+        # RedisError is the base class: ConnectionError and
+        # TimeoutError are covered, and so is any other Redis failure
+        # (e.g. ResponseError from a misbehaving server) — all fail
+        # closed with 503 instead of an unhandled 500 (P1-11).
         raise HTTPException(
             status_code=503,
             detail=_UNAVAILABLE_MSG,
@@ -482,18 +488,169 @@ def limit_change_password(
     _apply_buckets(request, buckets)
 
 
+# P1-11's new limiters reuse existing config fields (config.py is not
+# part of this change): the generous per-user read ceiling is
+# ``rate_limit_download_user`` (120/hour) and the per-IP ceiling is
+# ``rate_limit_download_ip`` (60/hour). If config.py later gains
+# dedicated fields, point the helpers at them.
+
+
+def _limit_per_user(
+    request: Request, user: User, scope: str, limit: int, window: int
+) -> None:
+    """One per-user bucket for a read/auth endpoint (P1-11)."""
+    if not settings.rate_limit_enabled:
+        return
+    buckets = [_check_once(scope, f"u:{user.id}", limit, window)]
+    _apply_buckets(request, buckets)
+
+
+def _limit_per_ip(request: Request, scope: str, limit: int, window: int) -> None:
+    """One per-IP bucket (P1-11)."""
+    if not settings.rate_limit_enabled:
+        return
+    buckets = [
+        _check_once(scope, f"ip:{get_client_ip(request)}", limit, window)
+    ]
+    _apply_buckets(request, buckets)
+
+
+def limit_me(request: Request, user: User = Depends(get_current_user)) -> None:
+    """GET /api/auth/me — per-user, generous (120/hour)."""
+    _limit_per_user(
+        request, user, "me_user",
+        settings.rate_limit_download_user,
+        settings.rate_limit_download_user_window_seconds,
+    )
+
+
+def limit_logout(request: Request) -> None:
+    """POST /api/auth/logout — per-IP, generous (60/hour)."""
+    _limit_per_ip(
+        request, "logout_ip",
+        settings.rate_limit_download_ip,
+        settings.rate_limit_download_ip_window_seconds,
+    )
+
+
+def limit_logout_all(
+    request: Request, user: User = Depends(get_current_user)
+) -> None:
+    """POST /api/auth/logout-all — per-user, generous (120/hour)."""
+    _limit_per_user(
+        request, user, "logout_all_user",
+        settings.rate_limit_download_user,
+        settings.rate_limit_download_user_window_seconds,
+    )
+
+
+async def limit_resend_verification(request: Request) -> None:
+    """POST /api/auth/resend-verification — per-IP AND per-email buckets.
+
+    Reuses the forgot-password email bucket pattern (same generous
+    numbers): an attacker must not be able to spam one address with
+    verification mail, and a shared IP must not be able to spray
+    resends across addresses.
+    """
+    if not settings.rate_limit_enabled:
+        return
+    ip = get_client_ip(request)
+    buckets = [
+        _check_once(
+            "resend_ip",
+            f"ip:{ip}",
+            settings.rate_limit_forgot_ip,
+            settings.rate_limit_forgot_ip_window_seconds,
+        )
+    ]
+    email = await _email_from_body(request)
+    if email is not None:
+        buckets.append(
+            _check_once(
+                "resend_email",
+                f"email:{_email_key(email)}",
+                settings.rate_limit_forgot_email,
+                settings.rate_limit_forgot_email_window_seconds,
+            )
+        )
+    _apply_buckets(request, buckets)
+
+
+def limit_dashboard_overview(
+    request: Request, user: User = Depends(get_current_user)
+) -> None:
+    """GET /api/dashboard/overview — per-user, generous (120/hour)."""
+    _limit_per_user(
+        request, user, "dashboard_overview_user",
+        settings.rate_limit_download_user,
+        settings.rate_limit_download_user_window_seconds,
+    )
+
+
+def limit_dashboard_history(
+    request: Request, user: User = Depends(get_current_user)
+) -> None:
+    """GET /api/dashboard/history — per-user, generous (120/hour)."""
+    _limit_per_user(
+        request, user, "dashboard_history_user",
+        settings.rate_limit_download_user,
+        settings.rate_limit_download_user_window_seconds,
+    )
+
+
+def limit_account_me(
+    request: Request, user: User = Depends(get_current_user)
+) -> None:
+    """GET /api/account/me — per-user, generous (120/hour)."""
+    _limit_per_user(
+        request, user, "account_me_user",
+        settings.rate_limit_download_user,
+        settings.rate_limit_download_user_window_seconds,
+    )
+
+
+def limit_delete_account(
+    request: Request, user: User = Depends(get_current_user)
+) -> None:
+    """DELETE /api/account — per-user.
+
+    Reuses the change-password limiter's numbers (10/hour per user):
+    account deletion is a destructive, password-gated action and gets
+    the same abuse ceiling as a password change (P0-4).
+    """
+    if not settings.rate_limit_enabled:
+        return
+    buckets = [
+        _check_once(
+            "delete_account_user",
+            f"u:{user.id}",
+            settings.rate_limit_change_password_user,
+            settings.rate_limit_change_password_user_window_seconds,
+        )
+    ]
+    _apply_buckets(request, buckets)
+
+
 # Re-exported for tests that want to drive the limiter directly.
 __all__ = [
     "close_client",
     "get_client",
     "get_client_ip",
     "RateLimitHeadersMiddleware",
+    "limit_account_me",
     "limit_change_password",
+    "limit_dashboard_history",
+    "limit_dashboard_overview",
+    "limit_delete_account",
     "limit_download",
     "limit_forgot_password",
     "limit_login",
+    "limit_logout",
+    "limit_logout_all",
+    "limit_me",
     "limit_refresh",
     "limit_register",
+    "limit_resend_verification",
     "limit_reset_password",
     "limit_upload",
     "limit_verify_email",

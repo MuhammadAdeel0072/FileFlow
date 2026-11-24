@@ -4,17 +4,42 @@ and a FK from user_id to users.id.
 
 Revision ID: 0002_stage3_auth
 Revises: 0001_stage2_jobs
+
+Dialect note (fixed 2026-11-24): the conversion_jobs changes MUST NOT
+use ``batch_alter_table(..., recreate="always")`` on PostgreSQL.
+Rebuilding the table drops its primary key, and the
+``uploaded_files`` / ``converted_files`` foreign keys depend on that
+key — Postgres refuses with ``DependentObjectsStillExist`` (and the
+``DROP ... CASCADE`` hint would destroy those FKs). So PostgreSQL
+uses plain ``ALTER TABLE`` (add columns + add FK, primary key and
+dependent FKs untouched), while SQLite — which cannot add or drop a
+FK with plain ALTER TABLE — keeps the batch rebuild. The batch path
+is SQLite-only; it never runs against PostgreSQL.
 """
 
 from __future__ import annotations
 
 import sqlalchemy as sa
+from alembic import context as alembic_context
 from alembic import op
 
 revision = "0002_stage3_auth"
 down_revision = "0001_stage2_jobs"
 branch_labels = None
 depends_on = None
+
+
+def _is_sqlite() -> bool:
+    """True when the migration runs against SQLite.
+
+    Online mode has a live bind; offline mode (``--sql`` emission)
+    has none, so fall back to the configured dialect.
+    """
+    bind = op.get_bind()
+    if bind is not None:
+        return bind.dialect.name == "sqlite"
+    ctx = alembic_context.get_context()
+    return ctx.dialect is not None and ctx.dialect.name == "sqlite"
 
 
 def upgrade() -> None:
@@ -103,16 +128,41 @@ def upgrade() -> None:
     )
     op.create_index("ix_auth_tokens_token_hash", "auth_tokens", ["token_hash"], unique=True)
     # conversion_jobs: guest owner id, queue priority, FK to users.
-    # batch mode so the FK add works on SQLite as well as Postgres.
-    with op.batch_alter_table("conversion_jobs", recreate="always") as batch:
-        batch.add_column(sa.Column("guest_id", sa.String(36), nullable=True))
-        batch.add_column(
+    # PostgreSQL: plain ALTER TABLE — the primary key and the
+    # uploaded_files / converted_files FKs that reference it are
+    # untouched. SQLite: batch rebuild (plain ALTER TABLE cannot add
+    # or drop a FK there). Adding the NOT NULL `priority` column with
+    # a server default fills existing rows with "standard"; adding
+    # the FK validates existing user_id values (NULLs pass; Stage 2
+    # never wrote a user_id, so a populated table upgrades cleanly).
+    if _is_sqlite():
+        with op.batch_alter_table("conversion_jobs", recreate="always") as batch:
+            batch.add_column(sa.Column("guest_id", sa.String(36), nullable=True))
+            batch.add_column(
+                sa.Column(
+                    "priority", sa.String(16), nullable=False, server_default="standard"
+                )
+            )
+            batch.create_foreign_key(
+                "fk_conversion_jobs_user_id",
+                "users",
+                ["user_id"],
+                ["id"],
+                ondelete="SET NULL",
+            )
+    else:
+        op.add_column(
+            "conversion_jobs", sa.Column("guest_id", sa.String(36), nullable=True)
+        )
+        op.add_column(
+            "conversion_jobs",
             sa.Column(
                 "priority", sa.String(16), nullable=False, server_default="standard"
-            )
+            ),
         )
-        batch.create_foreign_key(
+        op.create_foreign_key(
             "fk_conversion_jobs_user_id",
+            "conversion_jobs",
             "users",
             ["user_id"],
             ["id"],
@@ -121,10 +171,20 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("conversion_jobs", recreate="always") as batch:
-        batch.drop_constraint("fk_conversion_jobs_user_id", type_="foreignkey")
-        batch.drop_column("priority")
-        batch.drop_column("guest_id")
+    # Reverse of upgrade(): drop the FK first, then the two columns.
+    # PostgreSQL uses plain ALTER TABLE (no table rebuild, no CASCADE);
+    # SQLite needs the batch rebuild to drop a FK.
+    if _is_sqlite():
+        with op.batch_alter_table("conversion_jobs", recreate="always") as batch:
+            batch.drop_constraint("fk_conversion_jobs_user_id", type_="foreignkey")
+            batch.drop_column("priority")
+            batch.drop_column("guest_id")
+    else:
+        op.drop_constraint(
+            "fk_conversion_jobs_user_id", "conversion_jobs", type_="foreignkey"
+        )
+        op.drop_column("conversion_jobs", "priority")
+        op.drop_column("conversion_jobs", "guest_id")
     op.drop_index("ix_auth_tokens_token_hash", table_name="auth_tokens")
     op.drop_table("auth_tokens")
     op.drop_table("usage_records")

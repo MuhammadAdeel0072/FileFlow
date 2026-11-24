@@ -14,12 +14,30 @@ from PIL import Image
 
 from app.conversions.registry import ConversionError
 
+# Image-resize caps (Stage 5, P1-15): mirrored in api/uploads.py,
+# which enforces them at upload time when both dimensions are given.
+# The handler enforces them again on the final size (after
+# aspect-ratio scaling when only one side was given).
+MAX_IMAGE_RESIZE_DIMENSION = 10_000  # pixels per side
+MAX_IMAGE_RESIZE_MEGAPIXELS = 100  # width * height
+
+# Decompression-bomb guard (Stage 5, P1-8): Pillow warns above
+# MAX_IMAGE_PIXELS and raises DecompressionBombError above 2x it, so
+# this caps decodable images at 100 megapixels. _open_image converts
+# the bomb error into a clear user-facing message.
+Image.MAX_IMAGE_PIXELS = 50_000_000
+
 
 def _open_image(input_path: Path) -> Image.Image:
     try:
         img = Image.open(input_path)
         img.load()
         return img
+    except Image.DecompressionBombError:
+        raise ConversionError(
+            "This image is too large to process (over 100 megapixels). "
+            "Please try a smaller image."
+        ) from None
     except Exception:
         raise ConversionError(
             "This image could not be read — it may be corrupt or in an "
@@ -87,6 +105,18 @@ def image_resize(input_path: Path, output_path: Path, options: dict) -> None:
         width = max(1, round(orig_w * height / orig_h))
     if height is None:
         height = max(1, round(orig_h * width / orig_w))
+    # P1-15: cap each side at 10,000 px and the total at 100 MP, so a
+    # hostile resize cannot allocate a gigapixel image in memory.
+    if width > MAX_IMAGE_RESIZE_DIMENSION or height > MAX_IMAGE_RESIZE_DIMENSION:
+        raise ConversionError(
+            "Width and height must be at most "
+            f"{MAX_IMAGE_RESIZE_DIMENSION} pixels."
+        )
+    if width * height > MAX_IMAGE_RESIZE_MEGAPIXELS * 1_000_000:
+        raise ConversionError(
+            "The resized image is too large — at most "
+            f"{MAX_IMAGE_RESIZE_MEGAPIXELS} megapixels in total."
+        )
     try:
         resized = img.resize((width, height), Image.LANCZOS)
     except Exception:

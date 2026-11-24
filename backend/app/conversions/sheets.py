@@ -22,8 +22,11 @@ def _ensure_output(output_path: Path) -> None:
 
 def csv_to_excel(input_path: Path, output_path: Path, options: dict) -> None:
     """Convert a CSV file into an .xlsx workbook (one sheet, values kept)."""
+    # P1-14: read everything as strings with no NA substitution, so
+    # values survive verbatim — "007" stays "007", a date-like string
+    # is not rewritten as a date, and big integers do not overflow.
     try:
-        df = pd.read_csv(input_path)
+        df = pd.read_csv(input_path, dtype=str, keep_default_na=False)
     except Exception:
         raise ConversionError(
             "This CSV file could not be read — check it is a valid CSV file."

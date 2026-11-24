@@ -9,15 +9,17 @@ Two senders behind one interface:
 
 ``get_mailer()`` picks: SMTP host set -> ``SmtpMailer``; production
 without SMTP -> raises (never silently pretend an email was sent);
-anything else -> ``DevLogMailer``. Tokens are never logged at INFO in
-production — the dev log line only exists in the development fallback,
-and the link it carries is labelled DEV-ONLY.
+anything else -> ``DevLogMailer``. Tokens are never logged — the dev
+log line only records that a link was generated, for whom, and a
+short hash identifying the token; the URL itself is never logged
+(P2-6), so a log leak cannot hand out a live verification/reset link.
 
 ``send_*`` returns ``{"sent": bool, "dev_logged": bool}``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import smtplib
 from email.message import EmailMessage
@@ -83,15 +85,22 @@ class SmtpMailer(Mailer):
 
 
 class DevLogMailer(Mailer):
-    """Development fallback: log the link, send nothing.
+    """Development fallback: log that a link was generated, send nothing.
 
     Only ever constructed when no SMTP host is configured and the
-    environment is not production (see ``get_mailer``).
+    environment is not production (see ``get_mailer``). The log line
+    carries only the kind, the recipient, and a short SHA-256 prefix
+    identifying the token — never the link/URL itself (P2-6): a log
+    file must not be a source of live verification/reset links.
     """
 
     def _log(self, kind: str, email: str, link: str) -> dict[str, bool]:
+        token_id = hashlib.sha256(link.encode("utf-8")).hexdigest()[:12]
         logger.warning(
-            "DEV-ONLY — no email sent (%s to %s): %s", kind, email, link
+            "DEV-ONLY — no email sent (%s to %s): token %s",
+            kind,
+            email,
+            token_id,
         )
         return {"sent": False, "dev_logged": True}
 

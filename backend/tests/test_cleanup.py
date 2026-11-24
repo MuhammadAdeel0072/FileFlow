@@ -155,12 +155,15 @@ def test_sweep_fails_stale_processing_jobs(db_session: Session) -> None:
         output_format=".txt",
         status="processing",
         created_at=_utcnow() - timedelta(minutes=31),
+        # P1-6: the reaper keys on started_at, not created_at.
+        started_at=_utcnow() - timedelta(minutes=31),
     )
     fresh = ConversionJob(
         conversion_name="pdf-to-txt",
         input_format=".pdf",
         output_format=".txt",
         status="processing",
+        started_at=_utcnow() - timedelta(minutes=5),
     )
     db_session.add_all([old, fresh])
     db_session.commit()
@@ -186,6 +189,7 @@ def test_sweep_ignores_recent_processing_jobs(db_session: Session) -> None:
         output_format=".txt",
         status="processing",
         created_at=_utcnow() - timedelta(minutes=5),
+        started_at=_utcnow() - timedelta(minutes=5),
     )
     db_session.add(job)
     db_session.commit()
@@ -193,3 +197,112 @@ def test_sweep_ignores_recent_processing_jobs(db_session: Session) -> None:
     assert result["stale_jobs_failed"] == 0
     db_session.refresh(job)
     assert job.status == "processing"
+
+
+def test_sweep_never_reaps_never_started_jobs(db_session: Session) -> None:
+    """P1-6: a job in `processing` with no `started_at` (never claimed)
+    is NOT reaped, however old its created_at is — it stays queued for
+    a worker. And a job whose created_at is old but started_at is
+    recent (long queue backlog, converting now) survives too."""
+    never_started = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="processing",
+        created_at=_utcnow() - timedelta(hours=2),
+        started_at=None,
+    )
+    backlogged = ConversionJob(
+        conversion_name="pdf-to-txt",
+        input_format=".pdf",
+        output_format=".txt",
+        status="processing",
+        created_at=_utcnow() - timedelta(hours=2),
+        started_at=_utcnow() - timedelta(minutes=5),
+    )
+    db_session.add_all([never_started, backlogged])
+    db_session.commit()
+    result = sweep_expired(db_session)
+    assert result["stale_jobs_failed"] == 0
+    db_session.refresh(never_started)
+    db_session.refresh(backlogged)
+    assert never_started.status == "processing"
+    assert backlogged.status == "processing"
+
+
+def test_sweep_purges_stale_auth_rows(db_session: Session) -> None:
+    """P2-5: the hourly sweep deletes used/expired tokens, revoked or
+    expired refresh sessions, and usage records older than 90 days —
+    and keeps the live ones."""
+    from app.models import AuthToken, Session as SessionRow, UsageRecord, User
+
+    user = User(email="purge@example.com", password_hash="x")
+    db_session.add(user)
+    db_session.commit()
+    now = _utcnow()
+    db_session.add_all(
+        [
+            # Used token (still in date) and expired token: purged.
+            AuthToken(
+                user_id=user.id,
+                purpose="verify_email",
+                token_hash="a" * 64,
+                expires_at=now + timedelta(hours=1),
+                used_at=now,
+            ),
+            AuthToken(
+                user_id=user.id,
+                purpose="reset_password",
+                token_hash="b" * 64,
+                expires_at=now - timedelta(hours=1),
+            ),
+            # Live token: kept.
+            AuthToken(
+                user_id=user.id,
+                purpose="verify_email",
+                token_hash="c" * 64,
+                expires_at=now + timedelta(hours=1),
+            ),
+            # Revoked session and expired session: purged.
+            SessionRow(
+                user_id=user.id,
+                refresh_token_hash="d" * 64,
+                expires_at=now + timedelta(days=1),
+                revoked_at=now,
+            ),
+            SessionRow(
+                user_id=user.id,
+                refresh_token_hash="e" * 64,
+                expires_at=now - timedelta(hours=1),
+            ),
+            # Live session: kept.
+            SessionRow(
+                user_id=user.id,
+                refresh_token_hash="f" * 64,
+                expires_at=now + timedelta(days=1),
+            ),
+            # Usage record from 100 days ago: purged.
+            UsageRecord(
+                user_id=user.id,
+                period_start=now - timedelta(days=130),
+                period_end=now - timedelta(days=100),
+                conversions_used=3,
+            ),
+            # Current-month record: kept.
+            UsageRecord(
+                user_id=user.id,
+                period_start=now - timedelta(days=1),
+                period_end=now + timedelta(days=29),
+                conversions_used=1,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    result = sweep_expired(db_session)
+    assert result["auth_tokens_purged"] == 2
+    assert result["sessions_purged"] == 2
+    assert result["usage_records_purged"] == 1
+    assert db_session.query(AuthToken).count() == 1
+    assert db_session.query(SessionRow).count() == 1
+    assert db_session.query(UsageRecord).count() == 1

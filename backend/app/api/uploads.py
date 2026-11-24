@@ -23,6 +23,7 @@ with no owner at all); everyone else gets the same generic 404.
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -44,7 +45,7 @@ from app.core.guest import get_or_issue_guest_id, read_guest_id
 from app.core.rate_limit import limit_upload
 from app.core.security import get_optional_user
 from app.core.signing import owner_key_for_job, sign_download
-from app.core.storage import upload_path
+from app.core.storage import storage_root, upload_path
 from app.core.validation import ValidationError, validate_file
 from app.db import get_session
 from app.models import ConversionJob, ConvertedFile, Plan, UploadedFile, User
@@ -55,6 +56,23 @@ router = APIRouter(tags=["uploads"])
 
 _MAX_FILES_PER_REQUEST = 10
 
+# Image-resize caps (Stage 5, P1-15): mirrored in conversions/images.py,
+# which enforces them again in the handler (the upload-time check only
+# sees both dimensions when both are given; the handler sees the final
+# size after aspect-ratio scaling). Deliberately module constants, not
+# config — config.py belongs to another agent.
+MAX_IMAGE_RESIZE_DIMENSION = 10_000  # pixels per side
+MAX_IMAGE_RESIZE_MEGAPIXELS = 100  # width * height
+
+# Multipart overhead allowance for the Content-Length pre-check (P1-7):
+# boundaries + form fields on top of the files themselves.
+_MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
+
+# Bounded streaming read (P1-7): files are read in 1 MB chunks so a
+# huge upload is aborted as soon as it passes the plan limit, instead
+# of being read whole into RAM first.
+_READ_CHUNK_BYTES = 1024 * 1024
+
 # Per-conversion option whitelist: key -> validator/coercer.
 # Unknown option keys are rejected, so callers cannot smuggle settings
 # into a converter.
@@ -63,8 +81,8 @@ _OPTION_RULES: dict[str, dict[str, callable]] = {
     "pdf-extract-pages": {"pages": lambda v: _pages_str(v)},
     "pdf-split": {"pages_per_chunk": lambda v: _int_min(v, 1, "pages_per_chunk")},
     "image-resize": {
-        "width": lambda v: _int_min(v, 1, "width"),
-        "height": lambda v: _int_min(v, 1, "height"),
+        "width": lambda v: _int_resize_dim(v, "width"),
+        "height": lambda v: _int_resize_dim(v, "height"),
     },
     "image-convert": {"quality": lambda v: _int_range(v, 1, 100, "quality")},
     "image-compress": {"quality": lambda v: _int_range(v, 1, 100, "quality")},
@@ -96,6 +114,16 @@ def _int_min(value, minimum: int, name: str) -> int:
         raise ValidationError(f"{name} must be a whole number.") from None
     if n < minimum:
         raise ValidationError(f"{name} must be at least {minimum}.")
+    return n
+
+
+def _int_resize_dim(value, name: str) -> int:
+    """Resize dimension: a whole number, 1..MAX_IMAGE_RESIZE_DIMENSION."""
+    n = _int_min(value, 1, name)
+    if n > MAX_IMAGE_RESIZE_DIMENSION:
+        raise ValidationError(
+            f"{name} must be at most {MAX_IMAGE_RESIZE_DIMENSION} pixels."
+        )
     return n
 
 
@@ -144,7 +172,46 @@ def _validate_options(conversion_name: str, raw: str | None) -> dict:
         raise ValidationError("Choose the pages to extract, e.g. 2-4.")
     if conversion_name == "image-resize" and not cleaned:
         raise ValidationError("Enter a width, a height, or both to resize.")
+    if (
+        conversion_name == "image-resize"
+        and "width" in cleaned
+        and "height" in cleaned
+        and cleaned["width"] * cleaned["height"]
+        > MAX_IMAGE_RESIZE_MEGAPIXELS * 1_000_000
+    ):
+        raise ValidationError(
+            "The resized image is too large — at most "
+            f"{MAX_IMAGE_RESIZE_MEGAPIXELS} megapixels in total."
+        )
     return cleaned
+
+
+def _read_bounded(
+    upload: UploadFile, max_size: int, max_size_mb: int, plan_name: str = "Free"
+) -> bytes:
+    """Read one upload in bounded chunks, aborting over the plan limit.
+
+    P1-7: the whole file is never held in RAM before the size check —
+    the read stops (400) as soon as the accumulated bytes pass the
+    limit, so a 100 MB file costs ~1 MB of RAM, not 100 MB.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = upload.file.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_size:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This file is too large. The {plan_name} plan "
+                    f"limit is {max_size_mb} MB per file."
+                ),
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _utcnow() -> datetime:
@@ -172,6 +239,7 @@ def job_to_dict(job: ConversionJob, session: Session) -> dict:
         "job_id": job.id,
         "conversion": job.conversion_name,
         "status": job.status,
+        "priority": job.priority,
         "input_format": job.input_format,
         "output_format": job.output_format,
         "original_filename": job.original_filename,
@@ -203,12 +271,19 @@ def list_conversions() -> dict:
 
 # Quota-exhausted uploads are refused with 403 (not 429): the limit is
 # a plan rule, not a rate limit, and the message tells the user exactly
-# what to do about it. The same message is used by the worker when the
-# limit is hit between the upload check and completion.
-_QUOTA_EXHAUSTED_MSG = (
-    "You've used all 10 free conversions this month. "
-    "Upgrade to Pro for unlimited conversions."
-)
+# what to do about it. The same wording is used by the worker when the
+# limit is hit between the upload check and completion. The limit is
+# interpolated from the plan row — never hardcoded (Stage 5, P2-4).
+def _quota_exhausted_msg(limit: int | None, plan_slug: str) -> str:
+    if limit:
+        return (
+            f"You've used all {limit} {plan_slug} conversions this month. "
+            "Upgrade to Pro for unlimited conversions."
+        )
+    return (
+        "You've used all your conversions this month. "
+        "Upgrade to Pro for unlimited conversions."
+    )
 
 
 @router.post("/api/uploads", status_code=202)
@@ -229,7 +304,16 @@ def create_upload(
     priority queue for Pro); anyone else is a guest, identified by the
     ``ff_guest`` cookie (issued here on first upload). Quota is checked
     before any file is stored — an exhausted month is a 403.
+
+    Cross-agent contract: a request that carries an ``Authorization``
+    header but resolves to no valid user (expired/invalid token) gets
+    a 401 here instead of silently becoming a guest job. Guest uploads
+    (no ``Authorization`` header) are unchanged.
     """
+    if request.headers.get("authorization") is not None and user is None:
+        raise HTTPException(
+            status_code=401, detail="Invalid or expired access token."
+        )
     conv = registry.get(conversion)
     if conv is None:
         raise HTTPException(status_code=400, detail="Unknown conversion.")
@@ -260,6 +344,10 @@ def create_upload(
         out_ext = output_format.lower()
         if not out_ext.startswith("."):
             out_ext = f".{out_ext}"
+        if out_ext == ".jpeg":
+            # P2-7: ".jpeg" is accepted as an alias for ".jpg" on
+            # output, matching the input canonicalisation.
+            out_ext = ".jpg"
         if out_ext not in conv.output_exts:
             raise HTTPException(
                 status_code=400,
@@ -278,6 +366,7 @@ def create_upload(
     owner_user_id: str | None = None
     owner_guest_id: str | None = None
     priority = "standard"
+    plan_name = "Free"
     if user is not None:
         from app.services.auth import get_user_plan_slug
 
@@ -286,9 +375,11 @@ def create_upload(
         plan = session.get(Plan, plan_slug)
         if plan is not None:
             max_size_mb = plan.max_file_size_mb
+            plan_name = plan.name
             priority = "priority" if plan.priority_queue else "standard"
         else:  # plan rows missing (Alembic-only DB): seeded defaults
             max_size_mb = 100 if plan_slug == "pro" else 25
+            plan_name = "Pro" if plan_slug == "pro" else "Free"
             priority = "priority" if plan_slug == "pro" else "standard"
         retention = timedelta(days=settings.authed_retention_days)
     else:
@@ -296,6 +387,7 @@ def create_upload(
         # Guest size limit honours the config knob (the oversize test
         # monkeypatches it); it equals the free plan's 25 MB by default.
         max_size_mb = settings.max_file_size_free_mb
+        plan_name = "Free"
         retention = timedelta(hours=settings.guest_retention_hours)
     max_size = max_size_mb * 1024 * 1024
 
@@ -303,12 +395,36 @@ def create_upload(
         session, user, owner_guest_id
     )
     if not allowed:
-        raise HTTPException(status_code=403, detail=_QUOTA_EXHAUSTED_MSG)
+        raise HTTPException(
+            status_code=403, detail=_quota_exhausted_msg(_limit, _plan_slug)
+        )
 
-    # Read + validate every file BEFORE storing anything.
+    # Read + validate every file BEFORE storing anything. Files are
+    # read in bounded chunks (P1-7): the Content-Length is checked
+    # first against the worst case for this request, and each file's
+    # read aborts as soon as it passes the plan limit — nothing up to
+    # 10 x 100 MB is ever held in RAM at once.
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = None
+        if (
+            declared is not None
+            and declared
+            > _MAX_FILES_PER_REQUEST * max_size + _MULTIPART_OVERHEAD_BYTES
+        ):
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "This upload is too large. Your plan limit is "
+                    f"{max_size_mb} MB per file."
+                ),
+            )
     payloads: list[tuple[str, str, bytes, str]] = []
     for upload in files:
-        contents = upload.file.read()
+        contents = _read_bounded(upload, max_size, max_size_mb, plan_name)
         filename = upload.filename or ""
         try:
             ext = validate_file(
@@ -320,7 +436,10 @@ def create_upload(
                 # Full bytes: Office files (DOCX/PPTX/XLSX) are all ZIPs,
                 # so only the full contents can tell them apart and catch
                 # macro-enabled or renamed files (see validation.py).
+                # Text formats (.txt/.csv) are also validated on the
+                # FULL contents here (P1-13), not just the first 8 KB.
                 contents=contents,
+                plan_name=plan_name,
             )
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
@@ -346,7 +465,9 @@ def create_upload(
 
     stored: list[UploadedFile] = []
     try:
-        for filename, ext, contents, content_type in payloads:
+        for sort_order, (filename, ext, contents, content_type) in enumerate(
+            payloads
+        ):
             path = upload_path(job.id, ext)
             path.write_bytes(contents)
             stored.append(
@@ -357,6 +478,8 @@ def create_upload(
                     mime_type=content_type,
                     size_bytes=len(contents),
                     expires_at=expires_at,
+                    # P1-5: upload order, so merges sort deterministically.
+                    sort_order=sort_order,
                 )
             )
         session.add_all(stored)
@@ -364,16 +487,37 @@ def create_upload(
         session.commit()
     except Exception:
         session.rollback()
+        # P1-8: files already written for this job are orphaned without
+        # the rollback (no DB row points at them) — remove the job's
+        # upload directory best-effort so they do not leak on disk.
+        try:
+            shutil.rmtree(storage_root() / "uploads" / job.id, ignore_errors=True)
+        except OSError:
+            pass
         raise HTTPException(
             status_code=500, detail="The upload could not be saved. Please try again."
         ) from None
 
     # Enqueue on the matching queue (eager mode in tests runs it inline
-    # and completes the job, exactly as before).
-    run_conversion.apply_async(
-        args=[job.id],
-        queue="priority" if job.priority == "priority" else "default",
-    )
+    # and completes the job, exactly as before). P1-2: if the broker
+    # is down, apply_async raises — the job must NOT sit queued
+    # forever. Mark it failed with a retryable message and answer 503.
+    try:
+        run_conversion.apply_async(
+            args=[job.id],
+            queue="priority" if job.priority == "priority" else "default",
+        )
+    except Exception:
+        job.status = "failed"
+        job.error_message = (
+            "The conversion could not be queued, please try again."
+        )
+        job.completed_at = _utcnow()
+        session.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="The conversion could not be queued, please try again.",
+        ) from None
     session.refresh(job)
     return job_to_dict(job, session)
 

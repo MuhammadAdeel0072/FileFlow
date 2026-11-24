@@ -263,3 +263,35 @@ def test_monthly_rollover_prior_month_does_not_count(client, db_session) -> None
     usage = _overview(client, token)["usage"]
     assert usage["conversions_used"] == 1
     assert usage["conversions_remaining"] == 9
+
+
+# ---------------------------------------------------------------------------
+# P1-6: Pro subscription rolls forward — month 2 keeps Pro limits
+# ---------------------------------------------------------------------------
+
+def test_pro_subscription_in_second_month_keeps_pro_limits(client, db_session) -> None:
+    token, user_id = _make_user(client, "quota-pro2@example.com")
+    # Move the subscription to Pro for LAST month (its period has ended).
+    db_session.query(Subscription).filter(
+        Subscription.user_id == user_id
+    ).delete()
+    now = _utcnow()
+    first_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    prior_day = first_of_month - timedelta(days=1)
+    start, end = auth_service.current_period_bounds(prior_day)
+    db_session.add(
+        Subscription(
+            user_id=user_id, plan_id="pro", status="active",
+            current_period_start=start, current_period_end=end,
+        )
+    )
+    db_session.commit()
+    # A free user would be cut off at 10; a rolled-forward Pro user is
+    # unlimited, so 11 conversions all succeed.
+    for i in range(11):
+        resp = _upload_pdf(client, token)
+        assert resp.status_code == 202, (i, resp.text)
+        assert resp.json()["status"] == "completed"
+    overview = _overview(client, token)
+    assert overview["plan"]["monthly_conversion_limit"] is None
+    assert overview["usage"]["conversions_remaining"] is None

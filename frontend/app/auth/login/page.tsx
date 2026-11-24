@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
@@ -19,9 +19,14 @@ const inputClass =
   "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-ink-900 focus:outline-none focus:ring-2 focus:ring-brand-600";
 
 export default function LoginPage() {
-  const { login } = useAuth();
+  const { login, user, loading } = useAuth();
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
+
+  // Already signed in — no need to sign in again.
+  useEffect(() => {
+    if (!loading && user) router.replace("/dashboard");
+  }, [loading, user, router]);
   const {
     register,
     handleSubmit,
@@ -52,9 +57,15 @@ export default function LoginPage() {
         </p>
 
         {error && (
-          <p className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
-            {error}
-          </p>
+          <div className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
+            <p>{error}</p>
+            <p className="mt-2">
+              Haven&apos;t verified your email yet?{" "}
+              <Link href="/auth/verify-email" className="font-medium text-brand-600 hover:underline">
+                Resend the verification email
+              </Link>
+            </p>
+          </div>
         )}
 
         <form onSubmit={handleSubmit(onSubmit)} className="mt-6 space-y-4" noValidate>

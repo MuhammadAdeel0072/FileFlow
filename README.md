@@ -3,25 +3,25 @@
 FileFlow is an online document and file conversion SaaS: upload a file, pick an
 output format, convert, download. No desktop software to install.
 
-> **Stage 4 Phase 2 status (2026-11-23): Docker Compose is ready for
-> the live run.** Six services (Postgres, Redis, migrate gate, backend,
-> Celery worker, Celery beat, Next.js frontend — see below), a
-> production-appropriate frontend Dockerfile, non-root containers,
-> `.dockerignore` files, a full `.env.example`, and gated live-stack
-> integration tests are in place. Compose and the live Redis queue have
-> still not been RUN (no Docker/Redis in this VM) — the live run happens
-> on a Docker host; see "Running with Docker Compose" below. No live
-> payments: Stripe is still a placeholder.
+> **Stage 5 status (2026-11-24): full audit + bug fixing + release.**
+> All 17 converters, the full upload → Redis queue → Celery worker →
+> download lifecycle, auth, quotas and security were audited and
+> repaired (see `docs/ARCHITECTURE.md` §(i)). Backend suite **268
+> passed / 5 skipped** (Postgres migration tests enabled); the live
+> Redis + PostgreSQL + worker journey passed **4/4** gated live-stack
+> tests in this VM. **Docker Compose itself has still never been run**
+> — the live run happens on a Docker host; see "Running with Docker
+> Compose" below. No live payments: Stripe is still a placeholder.
 
 ## Stack
 
 | Layer | Technology |
 |---|---|
-| Frontend | Next.js 14 (App Router), TypeScript, Tailwind CSS, shadcn/ui, Lucide, Framer Motion |
+| Frontend | Next.js 14 (App Router), TypeScript, Tailwind CSS, shadcn/ui, Lucide |
 | Backend | Python 3.12, FastAPI, Pydantic v2 / pydantic-settings, SQLAlchemy, Alembic |
 | Queue | Redis 7 + Celery (conversion workers) |
 | Database | PostgreSQL 16 |
-| File processing | PyMuPDF, pypdf, python-docx, openpyxl, pandas, python-pptx, Pillow, pytesseract (LibreOffice headless deferred — see below) |
+| File processing | PyMuPDF, pypdf, python-docx, openpyxl, pandas, python-pptx, Pillow, LibreOffice headless (Word/PowerPoint → PDF) |
 | Infra | Docker + Docker Compose, environment-based config, structured logging, health checks |
 
 ## Quickstart (Docker Compose)
@@ -33,11 +33,13 @@ docker compose up --build
 
 - Frontend: http://localhost:3000
 - Backend API: http://localhost:8000 — health at `GET /health` and `GET /api/health`
-- PostgreSQL: localhost:5432 · Redis: localhost:6379
+- PostgreSQL: 127.0.0.1:5432 · Redis: 127.0.0.1:6379 (loopback-only since
+  Stage 5; Redis requires the `REDIS_PASSWORD` from `.env` — see
+  `.env.example`)
 
 ## Running with Docker Compose (Stage 4 Phase 2)
 
-Six services: `db` (Postgres 16), `redis` (Redis 7), `migrate`
+Seven services: `db` (Postgres 16), `redis` (Redis 7), `migrate`
 (Alembic gate), `backend` (FastAPI), `worker` (Celery), `beat`
 (Celery beat — hourly retention cleanup), `frontend` (Next.js
 standalone). Backend, worker and beat share one environment
@@ -48,7 +50,7 @@ share the `fileflow_storage` volume for uploads/outputs.
   backend/worker/beat only start after it exits successfully. A
   migration failure blocks the stack — it is never silently ignored.
   Verify with `docker compose exec backend alembic current`
-  (expect `0002_stage3_auth`). On a volume whose tables were created
+  (expect `0003_stage5_fixes`). On a volume whose tables were created
   by the app's `create_all` bootstrap without an `alembic_version`
   row, `upgrade head` fails; recover with
   `docker compose exec backend alembic stamp head` or a fresh volume
@@ -58,10 +60,22 @@ share the `fileflow_storage` volume for uploads/outputs.
   the client bundle at build time. That is the *browser's* address,
   not a container-network address.
 - **Celery:** eager mode is forced off in Compose, so conversions
-  always go through Redis + the worker. The hourly cleanup sweep runs
-  via `beat` (`fileflow.cleanup_expired`).
+  always go through Redis + the worker. The worker consumes the
+  `default` and `priority` queues (`-Q default,priority`; Pro jobs go
+  to `priority`) and its healthcheck is `celery inspect ping`. The
+  hourly cleanup sweep runs via `beat` (`fileflow.cleanup_expired`).
 - **Rate limiting:** on, backed by the same Redis; direct peer IP
   only — `TRUSTED_PROXIES` is deliberately unset in Compose.
+- **Redis auth:** `REDIS_PASSWORD` (dev default in Compose, override
+  in `.env` — it must be URL-safe) is required by the Redis server
+  and embedded in `REDIS_URL` / `CELERY_BROKER_URL` /
+  `CELERY_RESULT_BACKEND`. Any test or CLI command that talks to Redis
+  directly must include it, e.g.
+  `FF_TEST_REAL_REDIS_URL=redis://:fileflow-dev-redis-only@redis:6379/0`
+  (or the value of `REDIS_PASSWORD` from `.env`).
+- **CORS:** `CORS_ORIGINS` accepts a bare origin, a comma-separated
+  list, or a JSON list; `"*"` is rejected while credentials are
+  enabled.
 - **Verification on the Docker host:** run the gated live-stack tests
   inside the backend container (see `backend/tests/
   test_integration_live_stack.py` and the Phase 2 Windows commands):
@@ -93,7 +107,7 @@ Backend tests: `python -m pytest tests/` (from `backend/`).
 | Conversions / month | 10 | Unlimited (fair-use safeguards apply) |
 | Max file size | 25 MB | 100 MB |
 | Queue | Standard | Priority |
-| History | Basic | Extended |
+| History | 30 days | 365 days |
 | Batch processing | — | Where supported |
 
 Quotas are enforced **server-side** with a conditional atomic DB
@@ -167,9 +181,13 @@ configured reverse proxy exists.
 | Upload | 30 / hour per user, 10 / hour per IP (guest), 60 / hour per-IP ceiling |
 | Download | 120 / hour per user, 60 / hour per IP |
 | Change password | 10 / hour per user |
+| Resend verification | 5 / hour per email + 10 / hour per IP |
+| Delete account | 10 / hour per user |
+| Reads (`/me`, logout, dashboard, job status) | 120 / hour per user, 60 / hour per IP |
 
 All limits are env-overridable (`RATE_LIMIT_*`); `RATE_LIMIT_ENABLED`
-must never be `false` in production.
+must never be `false` in production. Any Redis error fails closed
+to **503** (not just connection errors).
 
 ## Security principles
 
@@ -181,28 +199,32 @@ must never be `false` in production.
 - Secrets live in environment variables / `.env` (never committed).
 - No end-to-end encryption is claimed — files are processed server-side.
 
-## Known limits (Stage 4 Phase 3)
+## Known limits (Stage 5)
 
 - 17 converters implemented and tested (PDF merge/split/rotate/compress/
   extract, PDF→TXT, PDF→JPG/PNG, PDF→Excel, PDF→Word, Word→PDF,
   PowerPoint→PDF, TXT→PDF, image convert/resize/compress, CSV↔Excel).
   Converted outputs are capped at 100 MB (`MAX_OUTPUT_SIZE_MB`) — a
   conversion whose output exceeds the cap fails with a clear message
-  instead of completing.
+  instead of completing. PDFs are capped at 500 pages globally (100 for
+  PDF→images, 200 for PDF→Word/Excel); images at 100 megapixels;
+  Office files at 1,000 ZIP entries / 512 MB uncompressed.
 - Rate limiting is implemented (Stage 4 Phase 1, see above); guest quotas
   are best-effort and cookie-based; the access token lives in
   localStorage, so a successful XSS attack on the frontend origin
   could steal it (short-lived, refresh token stays HttpOnly).
-- No virus scanning of uploads.
-- Celery runs in eager mode in tests; the live Redis queue and Docker
-  Compose are ready for the Docker-host run (Stage 4 Phase 2) but have
-  NOT been run in this VM (no Docker/Redis installed) — the gated
-  live-stack tests skip here and run on Windows Docker Desktop. The
-  backend image now also installs LibreOffice (~400–600 MB extra);
-  the image build and the first `soffice` run inside the container
-  are part of that Windows verification.
+- No virus scanning of uploads. No OCR anywhere: scanned PDFs convert
+  with images embedded (PDF→Word) or fail clearly (PDF→Excel, no
+  detectable tables); TXT→PDF refuses Arabic/Hebrew (needs RTL shaping)
+  and CJK (no glyph in the available fonts) with a clear message.
+- The live Redis queue, worker and PostgreSQL were verified in this VM
+  (real Redis 7 + real worker + real Postgres 16.15: gated live-stack
+  tests 4/4, manual journey 14/14). **Docker Compose itself has still
+  never been run** — the image builds and the Compose stack are part of
+  the Windows Docker Desktop verification.
 - No live payment processing. Stripe integration is a modular placeholder;
   it is not enabled without provider credentials and verified workflows.
+  Pro is therefore not purchasable yet; the pricing page says so.
 
 ## Repository layout
 

@@ -113,9 +113,15 @@ export default function DashboardPage() {
           </Link>
         </div>
         {recent_jobs.length === 0 ? (
-          <p className="mt-4 rounded-xl border border-slate-200 bg-white p-6 text-sm text-ink-500">
-            No conversions yet. Convert your first file above — it will show up here.
-          </p>
+          <div className="mt-4 rounded-xl border border-slate-200 bg-white p-6 text-sm text-ink-500">
+            <p>No conversions yet.</p>
+            <p className="mt-1">
+              <Link href="/" className="font-medium text-brand-600 hover:underline">
+                Convert your first file on the homepage
+              </Link>{" "}
+              — it will show up here.
+            </p>
+          </div>
         ) : (
           <ul className="mt-4 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white shadow-sm">
             {recent_jobs.map((job) => (

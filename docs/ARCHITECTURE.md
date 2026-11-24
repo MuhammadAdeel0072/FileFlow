@@ -206,12 +206,15 @@ upgrade is immediate with proration handled by Stripe.
   user with no source or dev dependencies. `NEXT_PUBLIC_API_URL` is a
   build arg holding the *browser's* backend address
   (default `http://localhost:8000`), baked into the client bundle.
-- **Backend image:** `python:3.12-slim`, tesseract + curl, runs as a
+- **Backend image:** `python:3.12-slim`, LibreOffice Writer/Impress
+  plus metric-compatible fonts (Carlito/Caladea), runs as a
   non-root `app` user; `/data/storage` is created and chowned at
   build time so the volume stays writable. Tests ship in the image
   on purpose (in-container `pytest` for Phase 2 verification).
   `.dockerignore` files keep `.venv`, `__pycache__`, `node_modules`,
   `.next`, `.env`, databases and storage out of both images.
+  (Stage 5: the tesseract binary and `pytesseract` were removed —
+  no OCR is implemented anywhere.)
 - **Celery beat:** the hourly `fileflow.cleanup_expired` sweep is
   scheduled in `celery_app.conf.beat_schedule` (code, not a database),
   so a fresh beat container picks it up with no setup. Eager mode is
@@ -256,10 +259,10 @@ upgrade is immediate with proration handled by Stripe.
   `processing` for more than 30 minutes (no single conversion may run
   longer than the 180 s LibreOffice timeout / 240 s Celery soft limit,
   so 30 min means the worker died mid-conversion) and removes any
-  partial output directory. The cutoff keys on `created_at` — there is
-  no `updated_at` column — so under an extreme queue backlog a job
-  could in theory be reaped while converting; that needs 30+ minutes
-  of queueing (20+ jobs ahead at concurrency 2).
+  partial output directory. Since Stage 5 (migration 0003) the cutoff
+  keys on `started_at` — set when the worker claims the job — so a job
+  that waited 30+ minutes in the queue is never reaped mid-conversion;
+  jobs that never started are never reaped at all.
 - **Worker concurrency:** 2 in Compose (approved decision) — LibreOffice
   conversions are memory-hungry. The Docker image grows ~400–600 MB
   with the LibreOffice packages.
@@ -267,6 +270,139 @@ upgrade is immediate with proration handled by Stripe.
   images embedded (PDF→Word) or fail clearly (PDF→Excel, no detectable
   tables). Layout is approximated for PDF→Word; LibreOffice renders
   ordinary Office documents faithfully but complex elements may differ.
+
+### (i) Stage 5 — full audit, bug fixing, release (2026-11-24)
+
+A repository-wide audit found three stack-breaking defects plus a
+long tail of real bugs; all were fixed, regression-tested, and
+verified (backend suite 268 passed / 5 skipped with the Postgres
+migration tests enabled; live Redis + worker + Postgres journey
+passed in this VM — see below).
+
+- **Queue routing (P0):** uploads enqueue to `default` / `priority`,
+  but no worker ever consumed those queues — `celery_app.py` declared
+  no `task_queues` and the Compose worker ran with no `-Q`, so a
+  default worker consumed only the `celery` queue and every real
+  conversion sat `queued` forever (masked in tests by eager mode).
+  Fixed: `task_queues=(Queue("default"), Queue("priority"))` +
+  `task_default_queue="default"` in `celery_app.py`, `-Q
+  default,priority` on the worker command, and the worker healthcheck
+  is now `celery inspect ping` (real responsiveness via the broker).
+  The job API exposes `priority` (`standard` / `priority`) so the
+  routing is observable. Beat and migrate have `healthcheck: disable`
+  (no meaningful probe exists for them); the beat schedule file lives
+  on the shared volume (`/data/storage/celerybeat-schedule`).
+- **CORS crash on boot (P0):** Compose passed `CORS_ORIGINS` as a
+  bare string, but pydantic-settings requires JSON for `list[str]`,
+  so `Settings()` raised at import and the backend never started.
+  Fixed: the field accepts a bare string, a comma-separated string,
+  or a JSON list (via a `mode="before"` validator); `"*"` is rejected
+  while credentials are enabled. The validator alone was NOT enough —
+  pydantic-settings 2.16.3 `json.loads()` the raw env value before any
+  validator runs, so the field also needs `NoDecode`.
+- **Redis / Kombu (P0):** Kombu 5.7's Redis transport requires
+  redis-py ≥ 6.4.0, but `requirements.txt` capped `redis<6` and kombu
+  was unpinned/transitive. Fixed: `redis>=6.4,<7`,
+  `celery[redis]>=5.4,<6` (extra explicit so pip enforces the floor),
+  `kombu>=5.5,<6`. Redis 6.4.0 verified with the full suite.
+- **Redis auth + loopback ports:** Redis now requires a password
+  (`REDIS_PASSWORD`, dev default `fileflow-dev-redis-only`,
+  overridable, must be URL-safe) embedded in `REDIS_URL` /
+  `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND`; db/redis host ports
+  are bound to `127.0.0.1` only (kept, so host verification still
+  works; LAN access does not). The worker no longer depends on the
+  backend being healthy (it needs only db/redis/migrate).
+- **Environment drift:** `x-backend-env` grew from 9 to 68 entries —
+  every `.env.example` setting the backend reads (`RATE_LIMIT_*`,
+  `MAIL_SMTP_*`, `LIBREOFFICE_*`, `PDF_TO_*`, `MAX_OUTPUT_SIZE_MB`,
+  JWT expiries, `FRONTEND_URL`, `STRIPE_*`, …) is passed explicitly
+  as `${VAR:-default}`; previously most were silently ignored.
+- **Production fail-fast (`config.py`):** when
+  `ENVIRONMENT=production`, startup refuses a default/short JWT
+  secret, a placeholder DB password, `JWT_ALGORITHM != "HS256"`,
+  `RATE_LIMIT_ENABLED=false`, and `CELERY_TASK_ALWAYS_EAGER=true`.
+  Guards are production-only; dev placeholders still work.
+- **Migration 0003 (`0003_stage5_fixes`):** adds
+  `uploaded_files.sort_order` (merge input order — previously
+  `created_at` ties could reorder a merge) and
+  `conversion_jobs.started_at` (reaper key — see (h)). Plain
+  `add_column` on both dialects; verified on PostgreSQL 16.15 and
+  SQLite (empty → head → base → head, data + FKs intact). The two PG
+  migration tests each get their own fresh database (fixture) so both
+  run in one suite invocation.
+- **Conversion-engine hardening:** atomic job claim (single
+  conditional `UPDATE … WHERE status='queued'`, `acks_late=True` so a
+  crashed worker redelivers safely); broker failure after commit
+  marks the job failed with a 503 instead of leaving it `queued`
+  forever; quota consumption + `ConvertedFile` insert + completion
+  share ONE commit (a failed completion can no longer leave quota
+  consumed); partial outputs are deleted on handler failure;
+  orphaned upload files are removed when storing fails; uploads are
+  read in bounded chunks with a Content-Length pre-check (413) instead
+  of whole files in RAM; full-bytes UTF-8 validation for `.txt`/`.csv`
+  at upload (empty CSV rejected); `csv-to-excel` preserves values
+  verbatim (`dtype=str, keep_default_na=False`); image-resize capped
+  at 10,000 px / 100 MP; JPG renders with `alpha=False`; global
+  500-page PDF cap; OOXML decompression-bomb caps (≤1,000 entries,
+  ≤512 MB total / ≤256 MB per entry uncompressed); Pillow
+  `MAX_IMAGE_PIXELS` (100 MP hard limit); password-protected PDFs
+  fail with a clear message in every handler; ZIP members use the
+  original filename stem; `.jpeg` accepted as a `jpg` output alias;
+  `txt-to-pdf` embeds a Unicode TTF (DejaVu/Liberation/Carlito) for
+  non-Latin-1 text — Arabic/Hebrew (needs RTL shaping) and CJK (no
+  glyph in the available fonts) are refused with a clear script-named
+  error; LibreOffice runs with a minimal environment (only `PATH`,
+  `HOME`, `TMPDIR`, `LANG` — no DB/JWT/SMTP secrets inherited).
+  Quota-exhausted messages interpolate the real plan limit (was a
+  hardcoded "10 free").
+- **Auth / security hardening:** `POST /api/auth/resend-verification`
+  (always generic 200, rate-limited) ends the unverified-account
+  dead-end; register is mail-failure resilient (201 with
+  `verification_email_sent: false` + resend guidance); unverified
+  login returns the same generic 401 as a wrong password (was a 403
+  that proved the account existed and the password was correct);
+  unknown-user logins run a dummy argon2 verify (no timing oracle);
+  passwords capped at 128 chars; refresh-token reuse revokes ALL of
+  the user's sessions; token consume/rotate are single conditional
+  `UPDATE`s (no double-use race); sibling verify/reset tokens are
+  invalidated on issue and on consume; password change revokes all
+  OTHER sessions (current one kept); `POST /api/auth/logout-all`;
+  account deletion requires the current password + rate limiting and
+  deletes the user's files immediately; `seed_plans` never overwrites
+  existing plan rows; an active Pro subscription rolls its period
+  forward instead of silently downgrading (real billing renewal is
+  still pending Stripe); backend security headers on every response
+  (HSTS, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`,
+  `default-src 'none'` CSP) and matching headers in `next.config.mjs`;
+  rate limits added to `/me`, logout, dashboard reads, account reads
+  and delete; any `redis.RedisError` fails closed to 503 (was only
+  `ConnectionError`/`TimeoutError`); dev mailer logs only a token
+  identifier, never the URL; the hourly sweep now also purges used /
+  expired auth tokens, revoked / expired sessions, and usage records
+  older than 90 days.
+- **Frontend (all 17 tools, no redesign):** `/tools`, `/pricing` and
+  `/about` pages built (they never existed — the 404s); popular-tools
+  cards link to `/?tool=<slug>` with preselection; change-password
+  uses PATCH (was POST → 405); `popularTools` slugs fixed
+  (`pdf-merge`, `pdf-compress`); mobile hamburger nav; retention copy
+  corrected (guest 24 h / signed-in 7 days); account deletion clears
+  auth context; client-side validation (extension, size, required
+  options); job polling via `authFetch` with a 10-minute cap and
+  retries; select defaults initialised; `°` only for degrees; footer
+  nav; branded `not-found.tsx` + favicon; `framer-motion` removed
+  (unused). The access token still lives in `localStorage` (documented
+  XSS trade-off); the JWT secret is still shared across JWT/download/
+  email-token HMAC uses (documented follow-up — see Security rules).
+- **Verified live in this VM (no Docker):** a real Redis 7 server +
+  real PostgreSQL 16.15 + uvicorn + a real Celery worker
+  (`-Q default,priority`, concurrency 2) ran the gated live-stack
+  tests — health, migration version at head, full register → login →
+  upload → worker conversion → download journey, real-Redis rate
+  limiting — **4/4 passed**, plus a manual journey (LibreOffice
+  word-to-pdf, 2-file pdf-merge in order, guest upload, Pro priority
+  job) — **14/14 checks passed**. Docker Compose itself has still
+  never been run — the Windows Docker Desktop verification remains
+  the step that proves the Compose stack end to end.
 
 ## Security rules
 
@@ -280,3 +416,11 @@ upgrade is immediate with proration handled by Stripe.
 - Secrets only via environment; structured logs never contain file
   contents, tokens, or passwords.
 - No end-to-end encryption is claimed — files are processed server-side.
+- **Documented follow-ups (Stage 5, not yet done):** one secret
+  (`JWT_SECRET_KEY`) still signs access JWTs and HMACs both download
+  tokens and email/reset tokens — a future change should split them
+  into purpose-specific secrets with rotation. The access token still
+  lives in `localStorage` (documented XSS trade-off in
+  `frontend/lib/auth.ts`); moving it to an HttpOnly cookie via a BFF
+  is a planned change. Guest quotas remain best-effort (an unsigned
+  cookie); no malware scanning exists anywhere in the product.

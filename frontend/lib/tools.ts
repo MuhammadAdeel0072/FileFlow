@@ -222,7 +222,7 @@ export const popularTools: Tool[] = [
     implemented: true,
   },
   {
-    slug: "merge-pdf",
+    slug: "pdf-merge",
     name: "Merge PDF",
     description: "Combine several PDFs into one document.",
     inputFormat: "PDF",
@@ -230,7 +230,7 @@ export const popularTools: Tool[] = [
     implemented: true,
   },
   {
-    slug: "compress-pdf",
+    slug: "pdf-compress",
     name: "Compress PDF",
     description: "Shrink a PDF file to a smaller size.",
     inputFormat: "PDF",
@@ -242,14 +242,6 @@ export const popularTools: Tool[] = [
     name: "JPG to PDF",
     description: "Turn JPG images into a PDF document.",
     inputFormat: "JPG",
-    outputFormat: "PDF",
-    implemented: false,
-  },
-  {
-    slug: "image-to-pdf",
-    name: "Image to PDF",
-    description: "Convert an image into a PDF file.",
-    inputFormat: "PNG / JPG",
     outputFormat: "PDF",
     implemented: false,
   },

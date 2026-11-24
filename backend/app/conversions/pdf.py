@@ -29,13 +29,62 @@ def _ensure_output(output_path: Path) -> None:
         )
 
 
+_PASSWORD_MESSAGE = (
+    "This PDF is password-protected. Please remove the password and try again."
+)
+
+# Global page cap (Stage 5, P1-8): a backstop for the converters
+# without their own stricter cap (pdf-to-images 100, pdf-to-word /
+# pdf-to-excel 200). A small file with an enormous page count would
+# otherwise burn unbounded worker time before the output-size cap
+# could stop it. Checked on open, before any page is processed.
+MAX_PDF_PAGES = 500
+
+
+def _check_page_count(count: int) -> None:
+    if count > MAX_PDF_PAGES:
+        raise ConversionError(
+            f"This PDF has {count} pages. The maximum is {MAX_PDF_PAGES} "
+            "pages — please split it and try again."
+        )
+
+
 def _open_reader(input_path: Path) -> PdfReader:
     try:
-        return PdfReader(str(input_path))
+        reader = PdfReader(str(input_path))
     except Exception:
         raise ConversionError(
             "This PDF could not be read — it may be corrupt or password-protected."
         ) from None
+    # P2-4: password-protected PDFs fail here with a clear message in
+    # every pypdf handler, instead of failing later (or silently).
+    if reader.is_encrypted:
+        raise ConversionError(_PASSWORD_MESSAGE)
+    _check_page_count(len(reader.pages))
+    return reader
+
+
+def _open_doc(input_path: Path) -> pymupdf.Document:
+    """Open a PDF with PyMuPDF, refusing password-protected files (P2-4)."""
+    try:
+        doc = pymupdf.open(str(input_path))
+    except Exception:
+        raise ConversionError(
+            "This PDF could not be read — it may be corrupt or password-protected."
+        ) from None
+    if doc.needs_pass:
+        doc.close()
+        raise ConversionError(_PASSWORD_MESSAGE)
+    _check_page_count(len(doc))
+    return doc
+
+
+def _safe_stem(stem: str | None, fallback: str) -> str:
+    """ZIP member stem: only safe characters, never a path / traversal."""
+    raw = (stem or "").strip()
+    safe = "".join(c for c in raw if c.isalnum() or c in ("-", "_", " ")).strip()
+    safe = safe.replace(" ", "_")
+    return safe or fallback
 
 
 def pdf_merge(input_path: Path, output_path: Path, options: dict) -> None:
@@ -45,9 +94,15 @@ def pdf_merge(input_path: Path, output_path: Path, options: dict) -> None:
     if len(sources) < 2:
         raise ConversionError("Merging needs at least two PDF files.")
     writer = PdfWriter()
+    # P1-10: keep every reader alive until after writer.write() — the
+    # writer holds pages that reference their reader, and rebinding
+    # the reader each iteration lets earlier readers be GC'd while
+    # their pages are still needed (indirect /Contents streams).
+    readers: list[PdfReader] = []
     try:
         for src in sources:
             reader = _open_reader(src)
+            readers.append(reader)
             for page in reader.pages:
                 writer.add_page(page)
         with open(output_path, "wb") as f:
@@ -75,7 +130,10 @@ def pdf_split(input_path: Path, output_path: Path, options: dict) -> None:
     total = len(reader.pages)
     if total == 0:
         raise ConversionError("This PDF has no pages to split.")
-    stem = input_path.stem
+    # P2-3: ZIP members use the sanitised original filename stem
+    # (threaded through options by the worker), not the random UUID
+    # storage stem.
+    stem = _safe_stem(options.get("original_stem"), input_path.stem)
     try:
         with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for i, start in enumerate(range(0, total, chunk), start=1):
@@ -121,12 +179,7 @@ def pdf_compress(input_path: Path, output_path: Path, options: dict) -> None:
     optimised PDFs may shrink only slightly, and scanned-image PDFs
     barely shrink at all. The output is always a valid PDF.
     """
-    try:
-        doc = pymupdf.open(str(input_path))
-    except Exception:
-        raise ConversionError(
-            "This PDF could not be read — it may be corrupt or password-protected."
-        ) from None
+    doc = _open_doc(input_path)
     try:
         doc.save(
             str(output_path),
@@ -201,18 +254,20 @@ def pdf_extract_pages(input_path: Path, output_path: Path, options: dict) -> Non
 
 def pdf_to_txt(input_path: Path, output_path: Path, options: dict) -> None:
     """Extract the text of a PDF into a plain-text file (PyMuPDF)."""
-    try:
-        doc = pymupdf.open(str(input_path))
-    except Exception:
-        raise ConversionError(
-            "This PDF could not be read — it may be corrupt or password-protected."
-        ) from None
+    doc = _open_doc(input_path)
     try:
         parts = [page.get_text() for page in doc]
     except Exception:
         raise ConversionError("The text could not be extracted from this PDF.") from None
     finally:
         doc.close()
+    # P1-12: a text-less PDF (e.g. a single scanned page) extracts to
+    # nothing — say so clearly instead of writing 0 bytes and letting
+    # _ensure_output raise a misleading "did not produce a file".
+    if not "".join(parts).strip():
+        raise ConversionError(
+            "No text could be found in this PDF — it may be a scanned document."
+        )
     try:
         output_path.write_text("\n".join(parts), encoding="utf-8")
     except Exception:
@@ -248,18 +303,8 @@ def pdf_to_images(input_path: Path, output_path: Path, options: dict) -> None:
             ) from None
     if not 72 <= dpi <= 300:
         raise ConversionError("DPI must be between 72 and 300.")
+    doc = _open_doc(input_path)
     try:
-        doc = pymupdf.open(str(input_path))
-    except Exception:
-        raise ConversionError(
-            "This PDF could not be read — it may be corrupt or password-protected."
-        ) from None
-    try:
-        if doc.needs_pass:
-            raise ConversionError(
-                "This PDF is password-protected. Please remove the "
-                "password and try again."
-            )
         total = len(doc)
         if total == 0:
             raise ConversionError("This PDF has no pages to convert.")
@@ -269,11 +314,18 @@ def pdf_to_images(input_path: Path, output_path: Path, options: dict) -> None:
                 f"{settings.pdf_to_images_max_pages} pages can be "
                 "converted to images at once."
             )
-        stem = input_path.stem
+        # P2-3: ZIP members use the sanitised original filename stem.
+        stem = _safe_stem(options.get("original_stem"), input_path.stem)
         try:
             with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 for i, page in enumerate(doc, start=1):
-                    pix = page.get_pixmap(dpi=dpi)
+                    # P1-17: JPEG cannot hold an alpha channel — a
+                    # transparent page renders as an RGBA pixmap and
+                    # pil_save fails ("cannot write mode RGBA as
+                    # JPEG"). Render JPG without alpha; PNG keeps it.
+                    pix = page.get_pixmap(
+                        dpi=dpi, alpha=(image_format == "png")
+                    )
                     buf = io.BytesIO()
                     if image_format == "jpg":
                         pix.pil_save(buf, format="JPEG", quality=90)
@@ -305,6 +357,10 @@ def pdf_to_excel(input_path: Path, output_path: Path, options: dict) -> None:
     PDFs contain no text layer, so they contain no tables either. No
     OCR is involved.
     """
+    # P2-4: pdfplumber's error on an encrypted PDF is cryptic — refuse
+    # password-protected files up front with the clear message.
+    _probe = _open_doc(input_path)
+    _probe.close()
     try:
         pdf = pdfplumber.open(str(input_path))
     except Exception:
@@ -380,18 +436,8 @@ def pdf_to_word(input_path: Path, output_path: Path, options: dict) -> None:
     (image-only) PDFs are converted with their images embedded, but
     the text in those images is not editable. No OCR is involved.
     """
+    doc = _open_doc(input_path)
     try:
-        doc = pymupdf.open(str(input_path))
-    except Exception:
-        raise ConversionError(
-            "This PDF could not be read — it may be corrupt or password-protected."
-        ) from None
-    try:
-        if doc.needs_pass:
-            raise ConversionError(
-                "This PDF is password-protected. Please remove the "
-                "password and try again."
-            )
         total = len(doc)
         if total == 0:
             raise ConversionError("This PDF has no pages to convert.")

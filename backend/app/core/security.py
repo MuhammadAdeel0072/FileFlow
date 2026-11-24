@@ -99,6 +99,30 @@ def _decode_access_token(token: str) -> str | None:
     return sub if isinstance(sub, str) and sub else None
 
 
+def get_access_token_issued_at(token: str) -> datetime | None:
+    """``iat`` of a valid access token as a naive UTC datetime, else None.
+
+    The access token is minted at the same instant as the refresh
+    session row for that login, so ``iat`` identifies which session a
+    Bearer token belongs to (used by password change to keep the
+    current session while revoking the others — the ``ff_refresh``
+    cookie has path ``/api/auth`` and is not sent to
+    ``/api/account/*``, so the cookie cannot identify it there).
+    """
+    try:
+        payload = jwt.decode(
+            token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
+        )
+    except JWTError:
+        return None
+    if payload.get("type") != _ACCESS_TOKEN_TYPE:
+        return None
+    iat = payload.get("iat")
+    if not isinstance(iat, int):
+        return None
+    return datetime.fromtimestamp(iat, timezone.utc).replace(tzinfo=None)
+
+
 # ---------------------------------------------------------------------------
 # Opaque refresh tokens (stored only as SHA-256)
 # ---------------------------------------------------------------------------

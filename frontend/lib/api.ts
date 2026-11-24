@@ -89,16 +89,17 @@ async function postJson<T>(
   body: unknown,
   fallback: string,
   authed = false,
+  method = "POST",
 ): Promise<T> {
   const fetchFn = authed ? authFetch : undefined;
   const res = fetchFn
     ? await fetchFn(path, {
-        method: "POST",
+        method,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       })
     : await fetch(`${API_URL}${path}`, {
-        method: "POST",
+        method,
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         body: JSON.stringify(body),
@@ -146,6 +147,23 @@ export async function logout(): Promise<void> {
 
 export async function verifyEmail(token: string): Promise<void> {
   await postJson("/api/auth/verify-email", { token }, "Email verification failed.");
+}
+
+/**
+ * Ask the backend to re-send the verification email. The endpoint always
+ * returns a generic 200, so the caller shows the same message regardless
+ * and a failure here is treated the same way (like forgotPassword).
+ */
+export async function resendVerification(email: string): Promise<void> {
+  try {
+    await postJson<{ message: string }>(
+      "/api/auth/resend-verification",
+      { email },
+      "Could not resend the verification email. Please try again.",
+    );
+  } catch {
+    /* Intentionally swallowed: the UI message is identical either way. */
+  }
 }
 
 export async function forgotPassword(email: string): Promise<void> {
@@ -200,11 +218,13 @@ export async function changePassword(
   currentPassword: string,
   newPassword: string,
 ): Promise<void> {
+  // Backend only accepts PATCH for this endpoint (dashboard.py).
   await postJson(
     "/api/account/password",
     { current_password: currentPassword, new_password: newPassword },
     "Could not change your password.",
     true,
+    "PATCH",
   );
 }
 
@@ -214,8 +234,12 @@ export async function getAccountMe(): Promise<AccountMe> {
   return (await res.json()) as AccountMe;
 }
 
-export async function deleteAccount(): Promise<void> {
-  const res = await authFetch("/api/account", { method: "DELETE" });
+export async function deleteAccount(currentPassword: string): Promise<void> {
+  const res = await authFetch("/api/account", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ current_password: currentPassword }),
+  });
   if (!res.ok) throw new Error(await apiErrorMessage(res, "Could not delete your account."));
   clearAccessToken();
 }

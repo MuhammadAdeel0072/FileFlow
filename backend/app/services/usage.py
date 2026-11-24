@@ -36,8 +36,12 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session as DBSession
 
-from app.models import ConversionJob, Plan, Subscription, UsageRecord, User, _utcnow
-from app.services.auth import current_period_bounds, get_user_plan_slug
+from app.models import ConversionJob, Plan, UsageRecord, User, _utcnow
+from app.services.auth import (
+    current_period_bounds,
+    get_user_plan_slug,
+    get_user_plan_slug_by_id,
+)
 
 # How many times a contended conditional UPDATE is retried on SQLite
 # "database is locked" before giving up (returns False — the worker
@@ -65,22 +69,12 @@ def _plan_limit(session: DBSession, plan_slug: str) -> int:
 def _active_plan_slug_for_user_id(session: DBSession, user_id: str) -> str:
     """Active subscription plan slug for a user id, else ``"free"``.
 
-    Mirrors ``services.auth.get_user_plan_slug`` but takes an id, so
-    the worker (which only has the job row) does not need a User object.
+    Delegates to ``services.auth`` so the Pro period roll-forward
+    (P1-6) applies here exactly as it does on the API path — the
+    worker (which only has the job row) must not see a different plan
+    than the dashboard shows.
     """
-    now = _utcnow()
-    subscription = (
-        session.query(Subscription)
-        .filter(
-            Subscription.user_id == user_id,
-            Subscription.status == "active",
-            Subscription.current_period_start <= now,
-            Subscription.current_period_end > now,
-        )
-        .order_by(Subscription.current_period_start.desc())
-        .first()
-    )
-    return subscription.plan_id if subscription is not None else "free"
+    return get_user_plan_slug_by_id(session, user_id)
 
 
 # ---------------------------------------------------------------------------

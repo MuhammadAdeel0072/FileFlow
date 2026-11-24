@@ -16,6 +16,7 @@ service (Stage 4 Phase 2).
 from __future__ import annotations
 
 from celery import Celery
+from kombu import Queue
 
 from app.core.config import settings
 
@@ -38,6 +39,14 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_time_limit=300,  # 5-minute hard limit per conversion
     task_soft_time_limit=240,
+    # Queue routing (uploads.py enqueues on "priority" or "default"):
+    # the queues must be DECLARED here, otherwise a default worker only
+    # consumes the built-in "celery" queue and jobs sit queued forever.
+    # The Compose worker also consumes both explicitly (-Q
+    # default,priority); task_default_queue covers any task sent with
+    # no explicit queue.
+    task_queues=(Queue("default"), Queue("priority")),
+    task_default_queue="default",
     # Beat schedule (Stage 4 Phase 2): the retention cleanup sweep
     # runs hourly in the Compose `beat` service. The schedule lives in
     # code, not in a database, so a fresh beat container picks it up

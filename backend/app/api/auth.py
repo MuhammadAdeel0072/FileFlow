@@ -23,8 +23,12 @@ from app.core.guest import GUEST_COOKIE_NAME
 from app.core.rate_limit import (
     limit_forgot_password,
     limit_login,
+    limit_logout,
+    limit_logout_all,
+    limit_me,
     limit_refresh,
     limit_register,
+    limit_resend_verification,
     limit_reset_password,
     limit_verify_email,
 )
@@ -63,6 +67,10 @@ class VerifyEmailRequest(BaseModel):
 
 
 class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class ResendVerificationRequest(BaseModel):
     email: str
 
 
@@ -133,21 +141,77 @@ def register(
     _limited: None = Depends(limit_register),
 ) -> dict:
     """Create an account + free subscription, then send the verification
-    email (dev: the link is only logged). Duplicate email -> 400."""
+    email (dev: the link is only logged). Duplicate email -> 400.
+
+    P0-2: if sending the verification email fails (e.g. production
+    without SMTP, where the mailer raises), the account is NOT left
+    stranded: the registration still succeeds (201) with
+    ``verification_email_sent: False`` and a message telling the user
+    to use resend-verification. The token row is already committed, so
+    resend can issue a fresh one. On success the response keeps its
+    original shape plus ``verification_email_sent: True``.
+    """
     try:
         user = auth_service.register_user(db, body.email, body.password)
     except auth_service.AuthError as err:
         raise _auth_error(err) from None
     raw_token = auth_service.issue_email_verification_token(db, user)
     db.commit()
-    get_mailer().send_verification_email(
-        user.email, auth_service.verification_link(raw_token)
-    )
+    try:
+        get_mailer().send_verification_email(
+            user.email, auth_service.verification_link(raw_token)
+        )
+    except Exception:
+        # Mail failure must not strand the account: the user can
+        # recover through POST /api/auth/resend-verification.
+        return {
+            "id": user.id,
+            "email": user.email,
+            "email_verified": False,
+            "verification_email_sent": False,
+            "message": (
+                "Your account was created, but the verification email "
+                "could not be sent. Please use resend verification to "
+                "have it sent again."
+            ),
+        }
     return {
         "id": user.id,
         "email": user.email,
         "email_verified": False,
+        "verification_email_sent": True,
         "message": "Check your email for a verification link",
+    }
+
+
+@router.post("/resend-verification")
+def resend_verification(
+    body: ResendVerificationRequest,
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_resend_verification),
+) -> dict:
+    """Issue a fresh verification token for an unverified account (P0-2).
+
+    Always 200 with the same generic message — whether the address is
+    unknown, already verified, or a fresh token was just mailed — so
+    account existence is never leaked. Issuing a fresh token
+    invalidates prior live verification tokens for that user. The
+    frontend resend button calls this endpoint.
+    """
+    raw_token = auth_service.request_email_verification_resend(db, body.email)
+    if raw_token is not None:
+        try:
+            user = auth_service.validate_email(body.email)
+            get_mailer().send_verification_email(
+                user, auth_service.verification_link(raw_token)
+            )
+        except Exception:
+            # The fresh token is already committed; the user can retry
+            # resend. Never leak the mail failure (or the account's
+            # existence) through the response.
+            pass
+    return {
+        "message": "If an account exists for this email, a verification link has been sent."
     }
 
 
@@ -158,7 +222,9 @@ def login(
     db: DBSession = Depends(get_session),
     _limited: None = Depends(limit_login),
 ) -> LoginResponse:
-    """401 on bad credentials, 403 when the email is not yet verified.
+    """401 on bad credentials — including unverified accounts, which
+    are indistinguishable from wrong credentials (P1-1: the old 403
+    leaked that the account exists and the password was correct).
     Sets the ``ff_refresh`` HttpOnly cookie. Also clears any ``ff_guest``
     cookie: the browser is now identified as this user, and a stale
     guest cookie would make the download endpoint treat later requests
@@ -198,13 +264,28 @@ def refresh(
 
 @router.post("/logout")
 def logout(
-    request: Request, response: Response, db: DBSession = Depends(get_session)
+    request: Request, response: Response, db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_logout),
 ) -> dict:
     """Revoke the session behind the cookie (if any), clear the cookie.
     Always 200."""
     auth_service.logout(db, request.cookies.get(_REFRESH_COOKIE))
     _clear_refresh_cookie(response)
     return {"message": "Logged out."}
+
+
+@router.post("/logout-all")
+def logout_all(
+    user: User = Depends(get_current_user),
+    db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_logout_all),
+) -> dict:
+    """Revoke ALL refresh sessions for the current user (P1-2) — every
+    device is signed out, including this one. No body. Always 200 for
+    an authenticated user. Access tokens already issued live at most
+    30 minutes; no new access token can be minted afterwards."""
+    auth_service.logout_all(db, user)
+    return {"message": "Logged out from all devices."}
 
 
 @router.post("/verify-email")
@@ -254,7 +335,8 @@ def reset_password(
 
 @router.get("/me", response_model=MeResponse)
 def me(
-    user: User = Depends(get_current_user), db: DBSession = Depends(get_session)
+    user: User = Depends(get_current_user), db: DBSession = Depends(get_session),
+    _limited: None = Depends(limit_me),
 ) -> MeResponse:
     """Current user + active plan slug. Bearer required (401 without)."""
     out = _user_out(user)

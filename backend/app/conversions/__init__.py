@@ -16,32 +16,49 @@ __all__ = ["registry", "ConversionRegistry", "Converter", "register_all"]
 
 
 def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry:
-    """Register every implemented converter on ``target`` (default: global)."""
+    """Register every implemented converter on ``target`` (default: global).
+
+    Idempotent per name (P2-8): a name already present is skipped, so
+    calling this on a partially-populated registry fills in the
+    missing converters instead of returning early and leaving it partial.
+    """
     reg = target or registry
-    if len(reg) > 0:
-        return reg  # already registered (e.g. re-import in tests)
-    reg.register(
+
+    def _once(
+        name: str,
+        input_exts: set[str],
+        output_exts: set[str],
+        handler,
+        description: str = "",
+        limitations: str = "",
+    ) -> None:
+        if reg.get(name) is None:
+            reg.register(
+                name, input_exts, output_exts, handler, description, limitations
+            )
+
+    _once(
         "pdf-merge",
         {".pdf"},
         {".pdf"},
         pdf.pdf_merge,
         description="Combine several PDFs into one document.",
     )
-    reg.register(
+    _once(
         "pdf-split",
         {".pdf"},
         {".zip"},
         pdf.pdf_split,
         description="Split a PDF into smaller PDFs, delivered as a ZIP file.",
     )
-    reg.register(
+    _once(
         "pdf-rotate",
         {".pdf"},
         {".pdf"},
         pdf.pdf_rotate,
         description="Rotate every page of a PDF by 90, 180 or 270 degrees.",
     )
-    reg.register(
+    _once(
         "pdf-compress",
         {".pdf"},
         {".pdf"},
@@ -52,14 +69,14 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
             "PDFs may shrink only slightly."
         ),
     )
-    reg.register(
+    _once(
         "pdf-extract-pages",
         {".pdf"},
         {".pdf"},
         pdf.pdf_extract_pages,
         description="Save selected pages of a PDF as a new PDF.",
     )
-    reg.register(
+    _once(
         "pdf-to-txt",
         {".pdf"},
         {".txt"},
@@ -67,7 +84,7 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
         description="Extract the text of a PDF into a plain-text file.",
         limitations="Scanned-image PDFs have no text to extract.",
     )
-    reg.register(
+    _once(
         "pdf-to-images",
         {".pdf"},
         {".zip"},
@@ -79,7 +96,7 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
             "searchable. No OCR is involved."
         ),
     )
-    reg.register(
+    _once(
         "pdf-to-excel",
         {".pdf"},
         {".xlsx"},
@@ -92,7 +109,7 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
             "no detectable tables."
         ),
     )
-    reg.register(
+    _once(
         "pdf-to-word",
         {".pdf"},
         {".docx"},
@@ -106,7 +123,7 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
         ),
     )
     # Office -> PDF (Stage 4 Phase 3, Step 5: LibreOffice headless).
-    reg.register(
+    _once(
         "word-to-pdf",
         {".docx"},
         {".pdf"},
@@ -118,7 +135,7 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
             "identically. Macro-enabled documents are rejected."
         ),
     )
-    reg.register(
+    _once(
         "pptx-to-pdf",
         {".pptx"},
         {".pdf"},
@@ -130,36 +147,40 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
             "Macro-enabled presentations are rejected."
         ),
     )
-    reg.register(
+    _once(
         "txt-to-pdf",
         {".txt"},
         {".pdf"},
         text.txt_to_pdf,
         description="Turn a plain-text file into a PDF.",
     )
-    reg.register(
+    _once(
         "image-convert",
         {".jpg", ".png", ".webp"},
         {".jpg", ".png", ".webp"},
         images.image_convert,
         description="Convert an image between JPG, PNG and WebP.",
     )
-    reg.register(
+    _once(
         "image-resize",
         {".jpg", ".png", ".webp"},
         {".jpg", ".png", ".webp"},
         images.image_resize,
         description="Resize an image to a width and/or height in pixels.",
     )
-    reg.register(
+    _once(
         "image-compress",
         {".jpg", ".png", ".webp"},
         {".jpg", ".png", ".webp"},
         images.image_compress,
         description="Shrink an image file by re-encoding it at lower quality.",
-        limitations="Already-compressed images may shrink only slightly.",
+        limitations=(
+            "Already-compressed images may shrink only slightly. "
+            "PNG output ignores the quality setting — PNG is lossless, "
+            "so quality only affects JPG and WebP output."
+        ),
     )
-    reg.register(
+    _once(
         "csv-to-excel",
         {".csv"},
         {".xlsx"},
@@ -167,7 +188,7 @@ def register_all(target: ConversionRegistry | None = None) -> ConversionRegistry
         description="Turn a CSV file into an Excel workbook.",
         limitations="Cell values are kept; cell formatting is not.",
     )
-    reg.register(
+    _once(
         "excel-to-csv",
         {".xlsx"},
         {".csv"},

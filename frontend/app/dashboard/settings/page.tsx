@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -32,12 +31,12 @@ const inputClass =
   "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-ink-900 focus:outline-none focus:ring-2 focus:ring-brand-600";
 
 export default function SettingsPage() {
-  const router = useRouter();
   const { logout } = useAuth();
   const [account, setAccount] = useState<AccountMe | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pwMessage, setPwMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [deleteArmed, setDeleteArmed] = useState(false);
+  const [deletePassword, setDeletePassword] = useState("");
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -85,13 +84,16 @@ export default function SettingsPage() {
       setDeleteArmed(true);
       return;
     }
+    if (!deletePassword) {
+      setDeleteError("Enter your current password to delete your account.");
+      return;
+    }
     setDeleting(true);
     setDeleteError(null);
     try {
-      await deleteAccount();
-      // Token already cleared by deleteAccount(); go home signed out.
-      router.push("/");
-      router.refresh();
+      await deleteAccount(deletePassword);
+      // Clear AuthContext (setUser(null)) and go home signed out.
+      await logout();
     } catch (err) {
       setDeleteError(
         err instanceof Error ? err.message : "Could not delete your account.",
@@ -289,6 +291,23 @@ export default function SettingsPage() {
             {deleteError}
           </p>
         )}
+        {deleteArmed && (
+          <div className="mt-4 max-w-sm">
+            <label htmlFor="deletePassword" className="block text-sm font-medium text-ink-900">
+              Current password
+            </label>
+            <input
+              id="deletePassword"
+              type="password"
+              autoComplete="current-password"
+              placeholder="Required to delete your account"
+              value={deletePassword}
+              disabled={deleting}
+              onChange={(e) => setDeletePassword(e.target.value)}
+              className={inputClass}
+            />
+          </div>
+        )}
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -301,13 +320,17 @@ export default function SettingsPage() {
             {deleting
               ? "Deleting…"
               : deleteArmed
-                ? "Click again to confirm deletion"
+                ? "Confirm deletion"
                 : "Delete my account"}
           </button>
           {deleteArmed && !deleting && (
             <button
               type="button"
-              onClick={() => setDeleteArmed(false)}
+              onClick={() => {
+                setDeleteArmed(false);
+                setDeletePassword("");
+                setDeleteError(null);
+              }}
               className="rounded-lg bg-white px-5 py-3 text-sm font-medium text-ink-900 ring-1 ring-slate-300 hover:bg-slate-100"
             >
               Cancel

@@ -200,3 +200,53 @@ def test_phase3_config_rejects_invalid_values() -> None:
         Settings(pdf_to_word_max_pages=0)
     with pytest.raises(PydanticValidationError):
         Settings(max_output_size_mb=0)
+
+
+# --- Decompression-bomb guards (Stage 5, P1-8) --------------------------
+
+
+def test_ooxml_too_many_entries_rejected() -> None:
+    """P1-8: an Office file with >1000 ZIP entries is rejected."""
+    from app.core.validation import inspect_ooxml
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for i in range(1001):
+            zf.writestr(f"file{i}.txt", b"x")
+    with pytest.raises(ValidationError, match="too many files"):
+        inspect_ooxml(buf.getvalue())
+
+
+def test_ooxml_total_uncompressed_size_capped(monkeypatch) -> None:
+    """P1-8: total uncompressed size over the cap is rejected.
+
+    The cap is monkeypatched small so the test does not need a real
+    512 MB document; the check itself is exercised on a real docx.
+    """
+    from app.core.validation import inspect_ooxml
+
+    monkeypatch.setattr(
+        "app.core.validation.MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES", 10
+    )
+    with pytest.raises(ValidationError, match="too much data"):
+        inspect_ooxml(make_docx_bytes())
+
+
+def test_ooxml_single_entry_too_large_capped(monkeypatch) -> None:
+    """P1-8: one entry expanding past the per-entry cap is rejected."""
+    from app.core.validation import inspect_ooxml
+
+    monkeypatch.setattr(
+        "app.core.validation.MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES", 10
+    )
+    with pytest.raises(ValidationError, match="too large"):
+        inspect_ooxml(make_docx_bytes())
+
+
+def test_ooxml_caps_are_sane_defaults() -> None:
+    """P1-8: the production caps are what the code documents."""
+    from app.core import validation
+
+    assert validation.MAX_OOXML_ENTRIES == 1_000
+    assert validation.MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES == 512 * 1024 * 1024
+    assert validation.MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES == 256 * 1024 * 1024

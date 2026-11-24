@@ -13,13 +13,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# System deps: tesseract binary for OCR; LibreOffice for Word /
-# PowerPoint -> PDF conversions (Stage 4 Phase 3, Step 5) with
-# metric-compatible fonts so Calibri/Cambria documents render with the
-# right metrics (fonts-crosextra-carlito/caladea).
-# curl is used by the Compose healthcheck path (python urllib).
+# System deps: LibreOffice for Word / PowerPoint -> PDF conversions
+# (Stage 4 Phase 3, Step 5) with metric-compatible fonts so
+# Calibri/Cambria documents render with the right metrics
+# (fonts-crosextra-carlito/caladea). No OCR is implemented, so no
+# tesseract binary is installed (Stage 5: pytesseract was removed as
+# an unused dependency).
+# NOTE: no curl — the healthcheck probes with Python urllib, not curl.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tesseract-ocr curl \
+    && apt-get install -y --no-install-recommends \
         libreoffice-writer-nogui libreoffice-impress-nogui \
         fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/* \
@@ -36,6 +38,6 @@ USER app
 EXPOSE 8000
 
 HEALTHCHECK --interval=10s --timeout=5s --retries=5 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

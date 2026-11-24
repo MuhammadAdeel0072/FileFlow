@@ -1,12 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { CheckCircle2 } from "lucide-react";
 import { register as apiRegister } from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
 
 const schema = z
   .object({
@@ -25,8 +27,15 @@ const inputClass =
   "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-ink-900 focus:outline-none focus:ring-2 focus:ring-brand-600";
 
 export default function RegisterPage() {
+  const { user, loading } = useAuth();
+  const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [registeredEmail, setRegisteredEmail] = useState<string | null>(null);
+
+  // Already signed in — no need to register again.
+  useEffect(() => {
+    if (!loading && user) router.replace("/dashboard");
+  }, [loading, user, router]);
   const {
     register,
     handleSubmit,
@@ -77,6 +86,9 @@ export default function RegisterPage() {
     <div className="mx-auto max-w-md px-4 py-14 sm:px-6">
       <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
         <h1 className="text-2xl font-bold text-ink-900">Create your FileFlow account</h1>
+        {/* Free-plan limits below match the backend seed (10/month, 25 MB):
+            there is no public plans endpoint, so they cannot be derived
+            from the dashboard API, which requires a signed-in user. */}
         <p className="mt-1 text-sm text-ink-500">
           Free plan: 10 conversions a month, up to 25 MB per file.
         </p>

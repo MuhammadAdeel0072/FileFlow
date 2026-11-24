@@ -42,29 +42,47 @@ export default function HomePage() {
           today; more tools are on the way.
         </p>
         <ul className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {popularTools.map((tool) => (
-            <li
-              key={tool.slug}
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
-            >
-              <p className="text-sm font-semibold text-ink-900">{tool.name}</p>
-              <p className="mt-1 text-sm text-ink-500">{tool.description}</p>
-              <p className="mt-3 text-xs font-medium uppercase tracking-wide text-ink-500">
-                {tool.inputFormat} → {tool.outputFormat}
-              </p>
-              <p className="mt-3">
-                {tool.implemented ? (
-                  <span className="inline-block rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700">
-                    Available now
-                  </span>
-                ) : (
-                  <span className="inline-block rounded-full bg-brand-50 px-3 py-1 text-xs font-medium text-brand-700">
-                    Coming soon
-                  </span>
-                )}
-              </p>
-            </li>
-          ))}
+          {popularTools.map((tool) => {
+            const card = (
+              <>
+                <p className="text-sm font-semibold text-ink-900">{tool.name}</p>
+                <p className="mt-1 text-sm text-ink-500">{tool.description}</p>
+                <p className="mt-3 text-xs font-medium uppercase tracking-wide text-ink-500">
+                  {tool.inputFormat} → {tool.outputFormat}
+                </p>
+                <p className="mt-3">
+                  {tool.implemented ? (
+                    <span className="inline-block rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700">
+                      Available now
+                    </span>
+                  ) : (
+                    <span className="inline-block rounded-full bg-brand-50 px-3 py-1 text-xs font-medium text-brand-700">
+                      Coming soon
+                    </span>
+                  )}
+                </p>
+              </>
+            );
+            // Available tools link to the homepage converter with that
+            // tool preselected; coming-soon tools stay inert cards.
+            return tool.implemented ? (
+              <li key={tool.slug}>
+                <Link
+                  href={`/?tool=${tool.slug}`}
+                  className="block rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition-colors hover:border-brand-500 hover:shadow"
+                >
+                  {card}
+                </Link>
+              </li>
+            ) : (
+              <li
+                key={tool.slug}
+                className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
+              >
+                {card}
+              </li>
+            );
+          })}
         </ul>
       </section>
     </div>

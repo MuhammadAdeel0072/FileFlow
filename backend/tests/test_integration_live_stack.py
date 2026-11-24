@@ -113,7 +113,7 @@ def test_live_health_endpoints() -> None:
 
 
 def test_live_migration_version_is_head() -> None:
-    """alembic_version must be at head (0002_stage3_auth).
+    """alembic_version must be at head (0003_stage5_fixes).
 
     This is the in-test equivalent of the documented
     `docker compose exec backend alembic current` check.
@@ -124,7 +124,7 @@ def test_live_migration_version_is_head() -> None:
     finally:
         conn.close()
     assert row is not None, "alembic_version table is empty — migrations never ran"
-    assert row[0] == "0002_stage3_auth", f"expected head 0002_stage3_auth, got {row[0]}"
+    assert row[0] == "0003_stage5_fixes", f"expected head 0003_stage5_fixes, got {row[0]}"
 
 
 # ---------------------------------------------------------------------------

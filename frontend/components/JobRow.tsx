@@ -28,7 +28,8 @@ function statusBadge(status: string) {
 
 export function formatDate(iso: string): string {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
 }
 
 /** One conversion row, shared by the dashboard overview and history pages. */

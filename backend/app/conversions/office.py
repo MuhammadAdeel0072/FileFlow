@@ -67,8 +67,16 @@ def _convert_to_pdf(input_path: Path, input_ext: str, output_path: Path) -> None
                 "The document could not be read. Please try again."
             ) from None
         profile = tmp_path / "lo-profile"
-        env = dict(os.environ)
-        env["HOME"] = str(tmp_path)
+        # Minimal environment for the child process (Stage 5, P1-13):
+        # LibreOffice needs HOME (isolated here) and PATH only. The
+        # parent's DATABASE_URL, JWT_SECRET_KEY, SMTP credentials and
+        # other secrets are deliberately NOT inherited.
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+        }
         cmd = [
             binary,
             "--headless",

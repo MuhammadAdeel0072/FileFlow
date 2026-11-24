@@ -206,7 +206,14 @@ def test_account_deletion_soft_deletes_and_revokes_sessions(client, db_session) 
     token, user_id, refresh_cookie = _make_user(client, "a-del@example.com")
     job = _upload_pdf(client, token)
     assert refresh_cookie
-    resp = client.delete("/api/account", headers=_headers(token))
+    # Delete requires the current password (Stage 5 hardening); the
+    # TestClient.delete() shortcut takes no json kwarg, so use request().
+    resp = client.request(
+        "DELETE",
+        "/api/account",
+        json={"current_password": PASSWORD},
+        headers=_headers(token),
+    )
     assert resp.status_code == 200, resp.text
     assert resp.json()["message"] == "Account deleted."
     # Old access token no longer works anywhere.

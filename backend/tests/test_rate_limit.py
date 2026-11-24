@@ -224,12 +224,17 @@ def test_forgot_password_email_limit(client, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_window_resets_after_expiry(client, monkeypatch):
-    _set_limits(monkeypatch, login_ip=2, login_ip_window=2,
+    # 5 s window (not 2 s): every login here pays ~0.5 s of argon2 —
+    # a real verify for a known user, the dummy verify for an unknown
+    # one (P1-12) — so three sequential logins take ~1.5 s and could
+    # straddle a 2 s fixed window, making the 429 flaky. The 5.5 s
+    # sleep is longer than the window, so the reset is still proven.
+    _set_limits(monkeypatch, login_ip=2, login_ip_window=5,
                 login_email=100, login_email_window=900)
     assert _login(client, "w@rl.test").status_code == 401
     assert _login(client, "w@rl.test").status_code == 401
     assert _login(client, "w@rl.test").status_code == 429
-    time.sleep(2.5)
+    time.sleep(5.5)
     assert _login(client, "w@rl.test").status_code == 401  # allowed again
 
 
@@ -388,7 +393,16 @@ def test_concurrent_requests_share_one_counter():
 
 def test_redis_down_returns_503(client):
     fake = rate_limit.get_client()
-    dead = redis.Redis(host="localhost", port=6399, decode_responses=True,
+    # A port with (almost certainly) nothing listening: bind port 0,
+    # take the assigned port, close it. The old hardcoded 6399 broke
+    # whenever a throwaway Redis happened to run on that port.
+    import socket
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+    dead = redis.Redis(host="127.0.0.1", port=dead_port, decode_responses=True,
                        socket_connect_timeout=2, socket_timeout=2)
     rate_limit.set_client(dead)
     try:
@@ -464,3 +478,104 @@ def _flush_prefix(client):
     keys = client.keys("ff:rl:*")
     if keys:
         client.delete(*keys)
+
+
+# ---------------------------------------------------------------------------
+# P1-11: limiters on previously uncovered endpoints + RedisError 503
+# ---------------------------------------------------------------------------
+
+def test_me_limit(client, db_session, monkeypatch):
+    token, _uid = _authed_client(client, db_session, "me@rl.test")
+    _set_limits(monkeypatch, download_user=2, download_user_window=3600)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+    resp = client.get("/api/auth/me", headers=headers)
+    assert resp.status_code == 429
+    assert resp.json() == GENERIC_429
+
+
+def test_logout_limit(client, monkeypatch):
+    _set_limits(monkeypatch, download_ip=2, download_ip_window=3600)
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 429
+
+
+def test_dashboard_overview_limit(client, db_session, monkeypatch):
+    token, _uid = _authed_client(client, db_session, "dash@rl.test")
+    _set_limits(monkeypatch, download_user=2, download_user_window=3600)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/dashboard/overview", headers=headers).status_code == 200
+    assert client.get("/api/dashboard/overview", headers=headers).status_code == 200
+    assert client.get("/api/dashboard/overview", headers=headers).status_code == 429
+    # History has its own per-user bucket under the same ceiling.
+    assert client.get("/api/dashboard/history", headers=headers).status_code == 200
+    assert client.get("/api/dashboard/history", headers=headers).status_code == 200
+    assert client.get("/api/dashboard/history", headers=headers).status_code == 429
+
+
+def test_account_me_limit(client, db_session, monkeypatch):
+    token, _uid = _authed_client(client, db_session, "acc@rl.test")
+    _set_limits(monkeypatch, download_user=2, download_user_window=3600)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/account/me", headers=headers).status_code == 200
+    assert client.get("/api/account/me", headers=headers).status_code == 200
+    assert client.get("/api/account/me", headers=headers).status_code == 429
+
+
+def test_delete_account_limit(client, db_session, monkeypatch):
+    """DELETE /api/account is rate-limited (10/hour per user, the
+    change-password ceiling): wrong-password attempts count, and the
+    third attempt in a 2/hour test window is a 429, not a 401."""
+    token, _uid = _authed_client(client, db_session, "del@rl.test")
+    _set_limits(monkeypatch, change_password_user=2,
+                change_password_user_window=3600)
+    headers = {"Authorization": f"Bearer {token}"}
+    for _ in range(2):
+        resp = client.request(
+            "DELETE", "/api/account",
+            json={"current_password": "wrong-password"}, headers=headers,
+        )
+        assert resp.status_code == 401
+    resp = client.request(
+        "DELETE", "/api/account",
+        json={"current_password": "wrong-password"}, headers=headers,
+    )
+    assert resp.status_code == 429
+    assert resp.json() == GENERIC_429
+
+
+def test_resend_verification_email_limit(client, monkeypatch):
+    _set_limits(monkeypatch, forgot_ip=100, forgot_ip_window=3600,
+                forgot_email=2, forgot_email_window=3600)
+    for _ in range(2):
+        assert client.post(
+            "/api/auth/resend-verification", json={"email": "rs@rl.test"}
+        ).status_code == 200
+    assert client.post(
+        "/api/auth/resend-verification", json={"email": "rs@rl.test"}
+    ).status_code == 429
+    # A different email from the same IP is unaffected.
+    assert client.post(
+        "/api/auth/resend-verification", json={"email": "rs2@rl.test"}
+    ).status_code == 200
+
+
+def test_redis_error_returns_503(client):
+    """Any redis.RedisError — not just ConnectionError/TimeoutError —
+    fails closed with 503 (P1-11)."""
+    fake = rate_limit.get_client()
+
+    class _BrokenRedis:
+        def eval(self, *args, **kwargs):
+            raise redis.RedisError("boom")
+
+    rate_limit.set_client(_BrokenRedis())
+    try:
+        resp = _login(client, "err@rl.test")
+        assert resp.status_code == 503
+        assert resp.json() == UNAVAILABLE_503
+        assert resp.headers["Retry-After"] == "30"
+    finally:
+        rate_limit.set_client(fake)

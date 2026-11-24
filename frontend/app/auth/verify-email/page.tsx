@@ -4,7 +4,7 @@ import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { CheckCircle2, Loader2, XCircle } from "lucide-react";
-import { verifyEmail } from "@/lib/api";
+import { verifyEmail, resendVerification } from "@/lib/api";
 
 type State = "loading" | "success" | "error";
 
@@ -15,6 +15,23 @@ function VerifyEmailInner() {
   const [error, setError] = useState<string | null>(
     token ? null : "No verification token was provided. Check the link in your email and try again.",
   );
+  const [resendEmail, setResendEmail] = useState("");
+  const [resending, setResending] = useState(false);
+  const [resendMessage, setResendMessage] = useState<string | null>(null);
+
+  async function onResend() {
+    if (!resendEmail.trim()) {
+      setResendMessage("Enter the email address you registered with.");
+      return;
+    }
+    setResending(true);
+    setResendMessage(null);
+    await resendVerification(resendEmail.trim());
+    setResending(false);
+    setResendMessage(
+      "If an account exists for that email, a new verification link has been sent. Check your inbox (and spam folder).",
+    );
+  }
 
   useEffect(() => {
     if (!token) return;
@@ -73,6 +90,33 @@ function VerifyEmailInner() {
               Try opening the verification link from your email again, or create
               a new account if the link has expired.
             </p>
+            <div className="mt-6 border-t border-slate-200 pt-6 text-left">
+              <label htmlFor="resend-email" className="block text-sm font-medium text-ink-900">
+                Resend verification email
+              </label>
+              <input
+                id="resend-email"
+                type="email"
+                autoComplete="email"
+                placeholder="you@example.com"
+                value={resendEmail}
+                onChange={(e) => setResendEmail(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-ink-900 focus:outline-none focus:ring-2 focus:ring-brand-600"
+              />
+              <button
+                type="button"
+                disabled={resending}
+                onClick={() => void onResend()}
+                className="mt-3 w-full rounded-lg bg-brand-600 px-5 py-3 text-sm font-medium text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {resending ? "Sending…" : "Resend verification email"}
+              </button>
+              {resendMessage && (
+                <p className="mt-3 text-sm text-ink-500" role="status">
+                  {resendMessage}
+                </p>
+              )}
+            </div>
             <div className="mt-6 flex flex-wrap justify-center gap-3">
               <Link
                 href="/auth/login"

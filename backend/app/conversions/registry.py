@@ -24,10 +24,11 @@ Registration
 ------------
 ``register(name, input_exts, output_exts, handler)`` declares one directed
 conversion (e.g. ``"pdf-to-word"``, ``{".pdf"}``, ``{".docx"}``). The
-registry refuses duplicate names and overlapping registrations so a format
-pair can never silently resolve to two different implementations. Only
-converters registered here are ever advertised to users — the frontend tool
-catalogue must never list a conversion the registry does not contain.
+registry refuses duplicate names only — two conversions may share an
+input/output format pair, in which case ``find()`` returns the first
+one registered. Only converters registered here are ever advertised
+to users — the frontend tool catalogue must never list a conversion
+the registry does not contain.
 
 Stage 1: this module is the contract only. No converters are registered.
 """
@@ -98,7 +99,9 @@ class ConversionRegistry:
 
         Raises:
             ValueError: if ``name`` is already registered or any extension
-                set is empty.
+                set is empty. Overlapping input/output format pairs are
+                NOT refused — only the name must be unique (``find()``
+                returns the first match for a pair).
         """
         if name in self._by_name:
             raise ValueError(f"conversion already registered: {name!r}")

@@ -110,6 +110,15 @@ def sniff_mime(header: bytes) -> str | None:
     return ".txt"  # caller distinguishes .txt vs .csv by extension
 
 
+# Decompression-bomb guards (Stage 5, P1-8): a small ZIP can expand
+# enormously when opened. An Office file with more entries, or more
+# total uncompressed bytes, than these caps is rejected at upload —
+# before LibreOffice or openpyxl ever opens it.
+MAX_OOXML_ENTRIES = 1_000
+MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MB
+MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MB
+
+
 def inspect_ooxml(contents: bytes) -> str:
     """Identify an Office Open XML document from its full ZIP contents.
 
@@ -123,11 +132,30 @@ def inspect_ooxml(contents: bytes) -> str:
     try:
         with zipfile.ZipFile(io.BytesIO(contents)) as zf:
             names = zf.namelist()
+            infos = zf.infolist()
     except zipfile.BadZipFile:
         raise ValidationError(
             "This Office file could not be read — it may be corrupt or "
             "in an unsupported format. Please check the file and try again."
         ) from None
+    if len(names) > MAX_OOXML_ENTRIES:
+        raise ValidationError(
+            "This Office file contains too many files inside it to be "
+            "checked safely. Please try a smaller document."
+        )
+    total_uncompressed = 0
+    for info in infos:
+        if info.file_size > MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES:
+            raise ValidationError(
+                "This Office file contains a file inside it that is too "
+                "large to be checked safely. Please try a smaller document."
+            )
+        total_uncompressed += info.file_size
+    if total_uncompressed > MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES:
+        raise ValidationError(
+            "This Office file expands to too much data to be checked "
+            "safely. Please try a smaller document."
+        )
     if not names:
         raise ValidationError(
             "This Office file is empty and cannot be converted."
@@ -165,6 +193,7 @@ def validate_file(
     allowed_exts: set[str],
     max_size_bytes: int | None = None,
     contents: bytes | None = None,
+    plan_name: str | None = None,
 ) -> str:
     """Validate one uploaded file; return its normalised extension.
 
@@ -176,7 +205,12 @@ def validate_file(
     is a ZIP container (``.docx``/``.pptx``/``.xlsx``): the header alone
     cannot tell the Office types apart, so the full contents are
     inspected for the required internal markers. Without it, an Office
-    file is rejected rather than trusted on its extension alone.
+    file is rejected rather than trusted on its extension alone. For
+    ``.txt``/``.csv`` the full contents are decoded as UTF-8 here, so
+    invalid bytes past the first 8 KB (and empty CSVs) are rejected at
+    upload instead of failing in the worker. ``plan_name`` (e.g.
+    ``"Free"`` / ``"Pro"``) names the plan in the size error; without
+    it the message says "Your plan limit".
     """
     validate_original_filename(filename)
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -197,10 +231,42 @@ def validate_file(
         settings.max_file_size_free_mb * 1024 * 1024
     )
     if size_bytes > limit:
+        # P2-2: name the caller's actual plan, never a hardcoded one.
+        if plan_name:
+            limit_msg = (
+                f"The {plan_name} plan limit is "
+                f"{limit / 1024 / 1024:.0f} MB per file."
+            )
+        else:
+            limit_msg = (
+                f"Your plan limit is {limit / 1024 / 1024:.0f} MB per file."
+            )
         raise ValidationError(
             f"This file is too large ({size_bytes / 1024 / 1024:.1f} MB). "
-            f"The Free plan limit is {limit / 1024 / 1024:.0f} MB per file."
+            f"{limit_msg}"
         )
+    # P1-13: text formats are validated on their FULL contents, not
+    # just the first 8 KB — a .txt/.csv that is valid UTF-8 for 8 KB
+    # and invalid afterwards (or an empty CSV) must fail here at
+    # upload, not later in the worker.
+    if ext in (".txt", ".csv") and contents is not None:
+        try:
+            full_text = contents.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValidationError(
+                "This text file is not valid UTF-8 text. Please save "
+                "it as UTF-8 and try again."
+            ) from None
+        if "\x00" in full_text:
+            raise ValidationError(
+                "This file could not be read — it may be corrupt or in an "
+                "unsupported format. Please check the file and try again."
+            )
+        if ext == ".csv" and not full_text.strip():
+            raise ValidationError(
+                "This CSV file is empty. Please upload a CSV file "
+                "with at least one row of data."
+            )
     sniffed = sniff_mime(header)
     if sniffed is None:
         raise ValidationError(

@@ -13,11 +13,14 @@ Rules enforced here (the API layer only maps errors to HTTP statuses):
   Wrong password / unknown email -> 401 with one generic message.
 - Refresh rotation: verify the stored hash, check expiry/revocation,
   revoke the old session row, issue a new one. Old tokens are rejected
-  after rotation.
+  after rotation. Re-presenting a rotated/revoked token is treated as
+  reuse: the whole session family is revoked (P0-5).
 - Email/reset tokens are single-use: ``used_at`` is set on first use and
-  reused/expired tokens are rejected. Forgot-password always reports the
-  same generic success and creates a token only if the account exists
-  AND is verified — so no token row (and no email) ever leaks existence.
+  reused/expired tokens are rejected. Issuing a token invalidates all
+  other live tokens of the same purpose for the user, and a successful
+  consume invalidates the remaining live ones (P1-3). Consumption is a
+  single conditional UPDATE so concurrent replays cannot double-use a
+  token (P1-4).
 - Usage/quota periods are calendar months (see ``current_period_bounds``).
 
 Plans are seeded idempotently by ``seed_plans``: free = 10 conversions /
@@ -31,8 +34,12 @@ too; the app lifespan relies on the same call.
 from __future__ import annotations
 
 import re
+import secrets
+import time
 from datetime import datetime, timedelta
 
+from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session as DBSession
 
 from app.core.config import settings
@@ -54,8 +61,23 @@ _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 _MAX_EMAIL_LEN = 254
 _MAX_LOCAL_LEN = 64
 _MIN_PASSWORD_LEN = 8
+# Argon2 over a multi-MB password is a CPU DoS vector: cap the length.
+_MAX_PASSWORD_LEN = 128
 
 _REFRESH_COOKIE_DAYS = settings.refresh_token_expire_days
+
+# Lazily-created argon2 hash of an unknowable random value, used as the
+# dummy hash for unknown/deleted users at login (P1-12): the login path
+# always pays for one argon2 verify, so timing does not leak whether
+# the account exists.
+_DUMMY_PASSWORD_HASH: str | None = None
+
+
+def _dummy_password_hash() -> str:
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+    return _DUMMY_PASSWORD_HASH
 
 
 class AuthError(Exception):
@@ -87,9 +109,14 @@ def validate_email(email: str) -> str:
 
 
 def validate_password(password: str) -> None:
-    """Passwords must be at least 8 characters. Raises AuthError (400)."""
+    """Passwords must be 8..128 characters. Raises AuthError (400).
+
+    The 128-char cap bounds argon2 work: an unbounded password is a
+    CPU DoS vector (P1-12)."""
     if not password or len(password) < _MIN_PASSWORD_LEN:
         raise AuthError(400, "Password must be at least 8 characters long.")
+    if len(password) > _MAX_PASSWORD_LEN:
+        raise AuthError(400, "Password must be at most 128 characters long.")
 
 
 # ---------------------------------------------------------------------------
@@ -138,15 +165,17 @@ _PLAN_DEFS = (
 
 
 def seed_plans(session: DBSession) -> None:
-    """Idempotent upsert of the free/pro plan rows (safe to call twice)."""
+    """Insert plan rows that are missing; never touch existing rows.
+
+    Earlier versions overwrote every field of existing plan rows on
+    every call, silently reverting any operator DB tuning (P1-5).
+    Insert-if-absent only: a missing row is created with the defaults,
+    an existing row (even a customised one) is left exactly as-is.
+    """
     for plan_def in _PLAN_DEFS:
         plan = session.get(Plan, plan_def["id"])
         if plan is None:
             session.add(Plan(**plan_def))
-        else:
-            for key, value in plan_def.items():
-                if key != "id":
-                    setattr(plan, key, value)
     session.flush()
 
 
@@ -166,29 +195,102 @@ def seed_free_subscription(session: DBSession, user: User) -> Subscription:
 
 
 def get_user_plan_slug(session: DBSession, user: User) -> str:
-    """Plan slug of the user's active subscription, else "free"."""
+    """Plan slug of the user's active subscription, else "free".
+
+    An otherwise-active subscription whose period has ended is rolled
+    forward by whole calendar months instead of downgrading the user
+    (P1-6): see ``_active_subscription``.
+    """
+    subscription = _active_subscription(session, user.id)
+    return subscription.plan_id if subscription is not None else "free"
+
+
+def get_user_plan_slug_by_id(session: DBSession, user_id: str) -> str:
+    """``get_user_plan_slug`` for callers that only have a user id."""
+    subscription = _active_subscription(session, user_id)
+    return subscription.plan_id if subscription is not None else "free"
+
+
+def _next_month_start(dt: datetime) -> datetime:
+    """First day of the calendar month after ``dt`` (``dt`` is a 1st)."""
+    if dt.month == 12:
+        return datetime(dt.year + 1, 1, 1)
+    return datetime(dt.year, dt.month + 1, 1)
+
+
+def _active_subscription(
+    session: DBSession, user_id: str
+) -> Subscription | None:
+    """The user's latest active subscription, rolling its period forward.
+
+    P1-6: there is no billing/Stripe yet, so no real renewal exists.
+    The honest minimal fix: when an otherwise-active subscription's
+    period has ended, advance ``current_period_start``/``end`` by one
+    calendar month at a time until the period covers now, instead of
+    silently falling back to free limits. Real billing renewal is
+    pending Stripe — when it lands, this roll-forward must be replaced
+    by a payment-gated renewal (a lapsed payment must then downgrade,
+    not roll forward).
+
+    The roll-forward is flushed, not committed: it persists when the
+    caller's transaction commits, and is recomputed idempotently on
+    the next read if the transaction rolls back, so a read-only caller
+    still sees the correct plan.
+    """
     now = _utcnow()
     subscription = (
         session.query(Subscription)
         .filter(
-            Subscription.user_id == user.id,
+            Subscription.user_id == user_id,
             Subscription.status == "active",
-            Subscription.current_period_start <= now,
-            Subscription.current_period_end > now,
         )
         .order_by(Subscription.current_period_start.desc())
         .first()
     )
-    return subscription.plan_id if subscription is not None else "free"
+    if subscription is None:
+        return None
+    if subscription.current_period_start > now:
+        # Period has not started yet: not active for this moment.
+        return None
+    if subscription.current_period_end <= now:
+        while subscription.current_period_end <= now:
+            subscription.current_period_start = subscription.current_period_end
+            subscription.current_period_end = _next_month_start(
+                subscription.current_period_end
+            )
+        session.flush()
+    return subscription
 
 
 # ---------------------------------------------------------------------------
 # Email / reset token issuance (raw token returned once, hash stored)
 # ---------------------------------------------------------------------------
 
+def _invalidate_live_tokens(
+    session: DBSession, user_id: str, purpose: str
+) -> None:
+    """Expire all live (unused, unexpired) tokens of ``purpose`` for a user.
+
+    P1-3 sibling invalidation: only the newest token of a purpose stays
+    usable. Expired (not ``used_at``) so the rows keep an honest audit
+    trail — they were superseded, not consumed.
+    """
+    now = _utcnow()
+    session.query(AuthToken).filter(
+        AuthToken.user_id == user_id,
+        AuthToken.purpose == purpose,
+        AuthToken.used_at.is_(None),
+        AuthToken.expires_at > now,
+    ).update(
+        {AuthToken.expires_at: now}, synchronize_session=False
+    )
+
+
 def _store_token(
     session: DBSession, user: User, purpose: str, ttl_seconds: int
 ) -> str:
+    # P1-3: a newly issued token supersedes any live sibling tokens.
+    _invalidate_live_tokens(session, user.id, purpose)
     raw, token_hash = issue_token(user.id, purpose, ttl_seconds)
     expires_at = _utcnow() + timedelta(seconds=ttl_seconds)
     session.add(
@@ -272,33 +374,52 @@ def _new_session_row(session: DBSession, user: User) -> tuple[str, Session]:
 def login_user(session: DBSession, email: str, password: str) -> tuple[User, str, str]:
     """Verify credentials; return ``(user, access_token, raw_refresh)``.
 
-    401 (generic) for unknown email / wrong password / deleted account;
-    403 when the email is not yet verified. Creates a Session row.
+    401 (one generic message) for unknown email / wrong password /
+    deleted account / unverified email. The unverified case used to
+    return 403 "Please verify your email first", which proved the
+    account exists AND the password was correct — that leak is fixed
+    (P1-1): unverified logins are now indistinguishable from wrong
+    credentials. An unverified user can still recover via the
+    resend-verification endpoint. A dummy argon2 verify runs for
+    unknown/deleted users so timing does not leak existence (P1-12).
+    Creates a Session row.
     """
     cleaned_email = (email or "").strip().lower()
     user = session.query(User).filter(User.email == cleaned_email).first()
     if user is None or user.deleted_at is not None:
+        # Dummy verify: same argon2 cost as a real check, so an
+        # attacker cannot tell "no such account" from "wrong password"
+        # by timing.
+        verify_password(password, _dummy_password_hash())
         raise AuthError(401, "Invalid email or password.")
     if not verify_password(password, user.password_hash):
         raise AuthError(401, "Invalid email or password.")
     if user.email_verified_at is None:
-        raise AuthError(403, "Please verify your email first.")
+        raise AuthError(401, "Invalid email or password.")
     raw_refresh, _row = _new_session_row(session, user)
     session.commit()
     return user, create_access_token(user.id), raw_refresh
 
 
-def _find_live_session(session: DBSession, raw_refresh: str) -> Session | None:
-    row = (
-        session.query(Session)
-        .filter(Session.refresh_token_hash == hash_refresh_token(raw_refresh))
-        .first()
+def revoke_all_sessions(
+    session: DBSession, user_id: str, except_session_id: str | None = None
+) -> int:
+    """Revoke every live refresh session for a user (P1-2).
+
+    ``except_session_id`` keeps one session (the caller's current one,
+    e.g. on password change) so the user is not logged out mid-flow.
+    Flushes; the caller commits. Returns the number revoked.
+    """
+    now = _utcnow()
+    query = session.query(Session).filter(
+        Session.user_id == user_id,
+        Session.revoked_at.is_(None),
     )
-    if row is None or row.revoked_at is not None:
-        return None
-    if row.expires_at <= _utcnow():
-        return None
-    return row
+    if except_session_id is not None:
+        query = query.filter(Session.id != except_session_id)
+    return query.update(
+        {Session.revoked_at: now}, synchronize_session=False
+    )
 
 
 def rotate_refresh_token(
@@ -306,16 +427,42 @@ def rotate_refresh_token(
 ) -> tuple[User, str, str]:
     """Rotate a refresh token; return ``(user, new_access, new_raw)``.
 
-    The old session row is revoked, so the old cookie is rejected after
-    rotation. Raises AuthError (401) for unknown/expired/revoked tokens.
+    The old session row is revoked with a single conditional UPDATE
+    (``revoked_at IS NULL AND expires_at > now``), so concurrent
+    replays cannot both succeed (P1-4). Raises AuthError (401) for
+    unknown/expired/revoked tokens. P0-5 reuse detection: if the
+    presented token's hash matches a session row that exists but is
+    revoked/expired — i.e. it was once valid and has been rotated —
+    the whole session family is revoked (a stolen rotated token is
+    evidence of compromise) and the caller still gets a plain 401.
     """
-    row = _find_live_session(session, raw_refresh)
+    token_hash = hash_refresh_token(raw_refresh)
+    now = _utcnow()
+    stmt = (
+        update(Session)
+        .where(
+            Session.refresh_token_hash == token_hash,
+            Session.revoked_at.is_(None),
+            Session.expires_at > now,
+        )
+        .values(revoked_at=now)
+        .returning(Session)
+    )
+    row = session.execute(stmt).scalar_one_or_none()
     if row is None:
+        existing = (
+            session.query(Session)
+            .filter(Session.refresh_token_hash == token_hash)
+            .first()
+        )
+        if existing is not None:
+            # Reuse of a once-valid token: revoke the whole family.
+            revoke_all_sessions(session, existing.user_id)
+            session.commit()
         raise AuthError(401, "Invalid or expired refresh token.")
     user = session.get(User, row.user_id)
     if user is None or user.deleted_at is not None:
         raise AuthError(401, "Invalid or expired refresh token.")
-    row.revoked_at = _utcnow()
     new_raw, _new_row = _new_session_row(session, user)
     session.commit()
     return user, create_access_token(user.id), new_raw
@@ -326,12 +473,32 @@ def logout(session: DBSession, raw_refresh: str | None) -> bool:
     call; returns True when a live session was revoked."""
     if not raw_refresh:
         return False
-    row = _find_live_session(session, raw_refresh)
-    if row is None:
+    now = _utcnow()
+    result = session.execute(
+        update(Session)
+        .where(
+            Session.refresh_token_hash == hash_refresh_token(raw_refresh),
+            Session.revoked_at.is_(None),
+            Session.expires_at > now,
+        )
+        .values(revoked_at=now)
+    )
+    if result.rowcount == 0:
         return False
-    row.revoked_at = _utcnow()
     session.commit()
     return True
+
+
+def logout_all(session: DBSession, user: User) -> int:
+    """Revoke ALL refresh sessions for the user (P1-2). Commits.
+
+    Access tokens are short-lived (30 min) and are not revoked — they
+    simply expire; the refresh family being dead means no new access
+    token can be minted. Returns the number of sessions revoked.
+    """
+    count = revoke_all_sessions(session, user.id)
+    session.commit()
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -345,22 +512,48 @@ def _consume_token(
 
     Returns the row or None (HMAC fail, no row, wrong purpose, expired,
     or already used — callers report one generic message for all cases).
+
+    P1-4 atomicity: the consume is ONE conditional UPDATE
+    (``used_at IS NULL AND expires_at > now``) with RETURNING, so two
+    concurrent replays cannot both succeed — exactly one UPDATE wins
+    the row. A transient SQLite lock is retried a few times.
+    On success the remaining live sibling tokens of the same purpose
+    are invalidated (P1-3).
     """
     verified = verify_token(raw_token, purpose)
     if verified is None:
         return None
     user_id, _expiry = verified
-    row = (
-        session.query(AuthToken)
-        .filter(AuthToken.token_hash == hash_auth_token(raw_token))
-        .first()
+    now = _utcnow()
+    stmt = (
+        update(AuthToken)
+        .where(
+            AuthToken.token_hash == hash_auth_token(raw_token),
+            AuthToken.user_id == user_id,
+            AuthToken.purpose == purpose,
+            AuthToken.used_at.is_(None),
+            AuthToken.expires_at > now,
+        )
+        .values(used_at=now)
+        .returning(AuthToken)
     )
-    if row is None or row.user_id != user_id or row.purpose != purpose:
+    row: AuthToken | None = None
+    last_error: Exception | None = None
+    for _attempt in range(5):
+        try:
+            row = session.execute(stmt).scalar_one_or_none()
+            break
+        except OperationalError as exc:
+            last_error = exc
+            session.rollback()
+            time.sleep(0.05 * (_attempt + 1))
+    if row is None:
+        if last_error is not None:
+            raise last_error
         return None
-    if row.used_at is not None or row.expires_at <= _utcnow():
-        return None
-    row.used_at = _utcnow()
     session.flush()
+    # P1-3: consuming one token invalidates the remaining live ones.
+    _invalidate_live_tokens(session, user_id, purpose)
     return row
 
 
@@ -395,6 +588,34 @@ def request_password_reset(session: DBSession, email: str) -> str | None:
     return raw
 
 
+def request_email_verification_resend(
+    session: DBSession, email: str
+) -> str | None:
+    """Issue a fresh verification token for an unverified account (P0-2).
+
+    Returns the raw token, or None when there is nothing to send: the
+    address is malformed, no account exists, the account is deleted,
+    or it is already verified. The caller always reports the same
+    generic 200, so existence is never leaked. Issuing the new token
+    invalidates prior live verification tokens (P1-3, via
+    ``_store_token``).
+    """
+    try:
+        cleaned_email = validate_email(email)
+    except AuthError:
+        return None
+    user = session.query(User).filter(User.email == cleaned_email).first()
+    if (
+        user is None
+        or user.deleted_at is not None
+        or user.email_verified_at is not None
+    ):
+        return None
+    raw = issue_email_verification_token(session, user)
+    session.commit()
+    return raw
+
+
 def reset_password(session: DBSession, raw_token: str, new_password: str) -> User | None:
     """Consume a reset_password token and set the new password.
 
@@ -413,17 +634,10 @@ def reset_password(session: DBSession, raw_token: str, new_password: str) -> Use
     if user is None or user.deleted_at is not None:
         return None
     user.password_hash = hash_password(new_password)
-    # Invalidate all other live sessions: a reset logs other devices out.
-    live = (
-        session.query(Session)
-        .filter(
-            Session.user_id == user.id,
-            Session.revoked_at.is_(None),
-            Session.expires_at > _utcnow(),
-        )
-        .all()
-    )
-    for other in live:
-        other.revoked_at = _utcnow()
+    # Invalidate ALL refresh sessions: a reset logs other devices out.
+    # (Verified in P1-2: this already revoked live sessions; it now
+    # uses the shared helper. Access tokens live up to 30 min — that
+    # residual window is accepted, no new access token can be minted.)
+    revoke_all_sessions(session, user.id)
     session.commit()
     return user

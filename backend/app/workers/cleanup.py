@@ -24,7 +24,15 @@ from sqlalchemy.orm import Session
 
 from app.core.storage import storage_root
 from app.db import SessionLocal
-from app.models import ConversionJob, ConvertedFile, UploadedFile, User
+from app.models import (
+    AuthToken,
+    ConversionJob,
+    ConvertedFile,
+    Session as SessionRow,
+    UploadedFile,
+    UsageRecord,
+    User,
+)
 from app.workers.celery_app import celery_app
 
 # Jobs stuck in `processing` longer than this are failed by the sweep
@@ -47,11 +55,11 @@ def reap_stale_jobs(
     the user would never get an answer. The hourly beat sweep fails
     them with a clear message instead.
 
-    The cutoff keys on `created_at` (there is no `updated_at` column):
-    a job is only in `processing` once a worker picked it up. Under
-    an extreme queue backlog a job could in theory have waited 30+
-    minutes before starting and be reaped while converting — that
-    needs 20+ jobs ahead of it at concurrency 2.
+    The cutoff keys on `started_at` (Stage 5, P1-6) — the moment the
+    worker's atomic claim succeeded — never on `created_at`: a job
+    queued 30+ minutes under backlog must not be reaped while it is
+    converting. Jobs that never started (`started_at` NULL) are NOT
+    reaped at all — they stay queued for a worker to pick up.
     """
     root = storage or storage_root()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -60,7 +68,8 @@ def reap_stale_jobs(
         session.query(ConversionJob)
         .filter(
             ConversionJob.status == "processing",
-            ConversionJob.created_at <= cutoff,
+            ConversionJob.started_at.isnot(None),
+            ConversionJob.started_at <= cutoff,
         )
         .all()
     )
@@ -82,6 +91,46 @@ def reap_stale_jobs(
             pass
     session.commit()
     return len(stale)
+
+
+def purge_stale_auth_rows(
+    session: Session, now: datetime | None = None
+) -> dict[str, int]:
+    """Delete auth rows that can never be used again (Stage 5, P2-5).
+
+    Used or expired single-use tokens, revoked or expired refresh
+    sessions, and usage records whose period ended over 90 days ago
+    (the current and recent months are kept — quota checks read the
+    current month's record). Without this, ``auth_tokens`` / ``sessions``
+    / ``usage_records`` grow forever. Called from the hourly sweep.
+    """
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    tokens = (
+        session.query(AuthToken)
+        .filter(
+            (AuthToken.used_at.isnot(None)) | (AuthToken.expires_at <= now)
+        )
+        .delete(synchronize_session=False)
+    )
+    sessions = (
+        session.query(SessionRow)
+        .filter(
+            (SessionRow.revoked_at.isnot(None))
+            | (SessionRow.expires_at <= now)
+        )
+        .delete(synchronize_session=False)
+    )
+    cutoff = now - timedelta(days=90)
+    usage = (
+        session.query(UsageRecord)
+        .filter(UsageRecord.period_end < cutoff)
+        .delete(synchronize_session=False)
+    )
+    return {
+        "auth_tokens_purged": tokens,
+        "sessions_purged": sessions,
+        "usage_records_purged": usage,
+    }
 
 
 def sweep_expired(session: Session, storage: Path | None = None) -> dict[str, int]:
@@ -123,6 +172,7 @@ def sweep_expired(session: Session, storage: Path | None = None) -> dict[str, in
                 pass
             session.delete(row)
             removed_rows += 1
+    purged = purge_stale_auth_rows(session, now=now)
     session.commit()
     # Prune empty per-job directories (best effort; failures are ignored).
     for kind in ("uploads", "outputs"):
@@ -139,6 +189,7 @@ def sweep_expired(session: Session, storage: Path | None = None) -> dict[str, in
         "files_removed": removed_files,
         "rows_removed": removed_rows,
         "stale_jobs_failed": stale_jobs_failed,
+        **purged,
     }
 
 

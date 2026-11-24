@@ -258,6 +258,10 @@ class ConversionJob(Base):
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Set by the worker when its atomic claim succeeds (Stage 5, P1-6):
+    # the stale-job reaper keys on this, never on created_at, so a job
+    # queued >30 min under backlog is not reaped mid-conversion.
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     user: Mapped[User | None] = relationship("User", back_populates="jobs")
     inputs: Mapped[list["UploadedFile"]] = relationship(
@@ -283,6 +287,10 @@ class UploadedFile(Base):
     mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Upload order within the job (Stage 5, P1-5): 0, 1, 2, ... in the
+    # order the files were received. The worker sorts merges by
+    # (sort_order, created_at) — created_at alone can tie.
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=_utcnow
     )

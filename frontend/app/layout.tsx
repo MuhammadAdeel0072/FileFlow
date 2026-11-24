@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import "./globals.css";
 import Header from "@/components/Header";
 import { AuthProvider } from "@/lib/auth-context";
@@ -25,6 +26,20 @@ export default function RootLayout({
                 Simple, secure file conversion. Guest files are deleted after 24
                 hours; logged-in outputs after 7 days.
               </p>
+              <nav className="mt-4 flex flex-wrap gap-5" aria-label="Footer navigation">
+                <Link href="/tools" className="font-medium text-ink-700 hover:text-brand-600">
+                  All Tools
+                </Link>
+                <Link href="/pricing" className="font-medium text-ink-700 hover:text-brand-600">
+                  Pricing
+                </Link>
+                <Link href="/about" className="font-medium text-ink-700 hover:text-brand-600">
+                  About
+                </Link>
+                <Link href="/" className="font-medium text-ink-700 hover:text-brand-600">
+                  Home
+                </Link>
+              </nav>
             </div>
           </footer>
         </AuthProvider>

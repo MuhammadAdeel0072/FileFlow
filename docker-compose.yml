@@ -1,7 +1,140 @@
-# FileFlow — Docker Compose (Stage 1: definitions only; not yet run end-to-end)
-# Requires a Docker host. In the staging VM Docker is NOT installed, so this
-# file is YAML-validated only until run where Docker is available.
+# FileFlow — Docker Compose (Stage 4 Phase 2)
+#
+# Services: db (Postgres), redis, migrate (Alembic gate), backend
+# (FastAPI), worker (Celery), beat (Celery beat — hourly retention
+# cleanup), frontend (Next.js standalone).
+#
+# MIGRATION GATE: the `migrate` service runs `alembic upgrade head`
+# and backend/worker/beat only start after it exits successfully
+# (depends_on: service_completed_successfully). A migration failure
+# BLOCKS the stack — it is never silently ignored. Check it with:
+#   docker compose logs migrate
+#   docker compose exec backend alembic current   # expect 0002_stage3_auth
+#
+# FRESH vs PRE-EXISTING VOLUMES: on a fresh volume, `upgrade head`
+# creates every table from the migration chain. On a volume whose
+# tables were created by the app's create_all bootstrap WITHOUT an
+# alembic_version row, `upgrade head` FAILS (it tries to create tables
+# that already exist). Recovery is one of:
+#   docker compose exec backend alembic stamp head   # adopt the schema as-is
+#   docker compose down -v                           # fresh volume (DATA LOSS)
+# The backend's init_db() create_all is a no-op safety net on a
+# migrated database; migrations own the schema.
+#
+# FRONTEND / BACKEND COMMUNICATION: the browser talks to the backend
+# directly at NEXT_PUBLIC_API_URL (default http://localhost:8000).
+# That value is the BROWSER's address, baked into the client bundle
+# at build time via the frontend build arg — it is NOT a
+# container-network address. CORS_ORIGINS must list the browser's
+# frontend origin (default http://localhost:3000). CORS_ORIGINS
+# accepts a bare string, a comma-separated string, or a JSON list
+# (see backend/app/core/config.py); "*" is rejected because the API
+# serves CORS with credentials allowed.
+#
+# HOST PORTS are bound to loopback only (127.0.0.1:...) so Postgres
+# and Redis are reachable from the Windows host for verification but
+# never exposed on the LAN. Do NOT remove the mappings: the Windows
+# verification procedure uses host access to both.
+#
+# REDIS AUTH: Redis requires REDIS_PASSWORD (dev-only default below;
+# override it in .env). The password is embedded in every Redis URL
+# the backend/worker/beat use. REDIS_PASSWORD must be URL-safe
+# (letters, digits, '-' and '_'): anything else breaks the URLs.
+# Live-stack test commands must pass it too, e.g.
+#   -e FF_TEST_REAL_REDIS_URL=redis://:fileflow-dev-redis-only@localhost:6379/0
+#
+# RATE LIMITING (Stage 4 Phase 1): ON in Compose, backed by the same
+# Redis. TRUSTED_PROXIES is deliberately NOT set anywhere here — no
+# reverse proxy is configured, so the limiter uses the direct peer IP
+# only and forwarded headers are never trusted (Anti's decision).
+#
+# CELERY: eager mode is forced OFF in Compose (CELERY_TASK_ALWAYS_EAGER
+# is set explicitly), so conversions always go through Redis + the
+# worker — the live queue path, not the in-process test path. The
+# worker consumes both queues (-Q default,priority); the queues are
+# also declared in app/workers/celery_app.py.
+#
+# HEALTHCHECKS use 127.0.0.1 (not localhost) to avoid IPv6 ::1
+# resolution issues on musl/Alpine. Worker/beat/migrate have no HTTP
+# server, so they do NOT inherit the backend's HTTP probe: the
+# worker is probed with `celery inspect ping` (real responsiveness
+# via the broker) and beat/migrate healthchecks are disabled.
 name: fileflow
+
+# Shared backend/worker/beat environment. One definition, used by all
+# three so their configuration can never drift apart. Every setting
+# from .env.example that the backend reads is passed here explicitly
+# as ${VAR:-default} (default = the .env.example value), so changing
+# a value in .env actually reaches the containers.
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-fileflow-dev-redis-only}
+  REDIS_URL: redis://:${REDIS_PASSWORD:-fileflow-dev-redis-only}@redis:6379/0
+  CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-fileflow-dev-redis-only}@redis:6379/0
+  CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-fileflow-dev-redis-only}@redis:6379/1
+  CELERY_TASK_ALWAYS_EAGER: "false"
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-generate-a-random-64-char-secret}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+  REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+  STORAGE_PATH: /data/storage
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+  MAX_FILE_SIZE_FREE_MB: ${MAX_FILE_SIZE_FREE_MB:-25}
+  MAX_FILE_SIZE_PRO_MB: ${MAX_FILE_SIZE_PRO_MB:-100}
+  GUEST_RETENTION_HOURS: ${GUEST_RETENTION_HOURS:-24}
+  AUTHED_RETENTION_DAYS: ${AUTHED_RETENTION_DAYS:-7}
+  DOWNLOAD_LINK_TTL_MINUTES: ${DOWNLOAD_LINK_TTL_MINUTES:-60}
+  LIBREOFFICE_BINARY: ${LIBREOFFICE_BINARY:-soffice}
+  LIBREOFFICE_TIMEOUT_SECONDS: ${LIBREOFFICE_TIMEOUT_SECONDS:-180}
+  PDF_TO_WORD_MAX_PAGES: ${PDF_TO_WORD_MAX_PAGES:-200}
+  PDF_TO_EXCEL_MAX_PAGES: ${PDF_TO_EXCEL_MAX_PAGES:-200}
+  PDF_TO_IMAGES_MAX_PAGES: ${PDF_TO_IMAGES_MAX_PAGES:-100}
+  PDF_TO_IMAGES_DEFAULT_DPI: ${PDF_TO_IMAGES_DEFAULT_DPI:-150}
+  MAX_OUTPUT_SIZE_MB: ${MAX_OUTPUT_SIZE_MB:-100}
+  MAIL_SMTP_HOST: ${MAIL_SMTP_HOST:-}
+  MAIL_SMTP_PORT: ${MAIL_SMTP_PORT:-587}
+  MAIL_SMTP_USER: ${MAIL_SMTP_USER:-}
+  MAIL_SMTP_PASSWORD: ${MAIL_SMTP_PASSWORD:-}
+  MAIL_FROM: ${MAIL_FROM:-noreply@fileflow.local}
+  EMAIL_TOKEN_TTL_HOURS: ${EMAIL_TOKEN_TTL_HOURS:-24}
+  PASSWORD_RESET_TOKEN_TTL_MINUTES: ${PASSWORD_RESET_TOKEN_TTL_MINUTES:-60}
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+  RATE_LIMIT_REDIS_PREFIX: ${RATE_LIMIT_REDIS_PREFIX:-ff:rl:}
+  RATE_LIMIT_LOGIN_IP: ${RATE_LIMIT_LOGIN_IP:-10}
+  RATE_LIMIT_LOGIN_IP_WINDOW_SECONDS: ${RATE_LIMIT_LOGIN_IP_WINDOW_SECONDS:-900}
+  RATE_LIMIT_LOGIN_EMAIL: ${RATE_LIMIT_LOGIN_EMAIL:-5}
+  RATE_LIMIT_LOGIN_EMAIL_WINDOW_SECONDS: ${RATE_LIMIT_LOGIN_EMAIL_WINDOW_SECONDS:-900}
+  RATE_LIMIT_REGISTER_IP: ${RATE_LIMIT_REGISTER_IP:-5}
+  RATE_LIMIT_REGISTER_IP_WINDOW_SECONDS: ${RATE_LIMIT_REGISTER_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_REFRESH_IP: ${RATE_LIMIT_REFRESH_IP:-60}
+  RATE_LIMIT_REFRESH_IP_WINDOW_SECONDS: ${RATE_LIMIT_REFRESH_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_FORGOT_IP: ${RATE_LIMIT_FORGOT_IP:-10}
+  RATE_LIMIT_FORGOT_IP_WINDOW_SECONDS: ${RATE_LIMIT_FORGOT_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_FORGOT_EMAIL: ${RATE_LIMIT_FORGOT_EMAIL:-5}
+  RATE_LIMIT_FORGOT_EMAIL_WINDOW_SECONDS: ${RATE_LIMIT_FORGOT_EMAIL_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_RESET_IP: ${RATE_LIMIT_RESET_IP:-10}
+  RATE_LIMIT_RESET_IP_WINDOW_SECONDS: ${RATE_LIMIT_RESET_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_VERIFY_IP: ${RATE_LIMIT_VERIFY_IP:-10}
+  RATE_LIMIT_VERIFY_IP_WINDOW_SECONDS: ${RATE_LIMIT_VERIFY_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_UPLOAD_USER: ${RATE_LIMIT_UPLOAD_USER:-30}
+  RATE_LIMIT_UPLOAD_USER_WINDOW_SECONDS: ${RATE_LIMIT_UPLOAD_USER_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_UPLOAD_GUEST: ${RATE_LIMIT_UPLOAD_GUEST:-10}
+  RATE_LIMIT_UPLOAD_GUEST_WINDOW_SECONDS: ${RATE_LIMIT_UPLOAD_GUEST_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_UPLOAD_IP: ${RATE_LIMIT_UPLOAD_IP:-60}
+  RATE_LIMIT_UPLOAD_IP_WINDOW_SECONDS: ${RATE_LIMIT_UPLOAD_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_DOWNLOAD_USER: ${RATE_LIMIT_DOWNLOAD_USER:-120}
+  RATE_LIMIT_DOWNLOAD_USER_WINDOW_SECONDS: ${RATE_LIMIT_DOWNLOAD_USER_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_DOWNLOAD_IP: ${RATE_LIMIT_DOWNLOAD_IP:-60}
+  RATE_LIMIT_DOWNLOAD_IP_WINDOW_SECONDS: ${RATE_LIMIT_DOWNLOAD_IP_WINDOW_SECONDS:-3600}
+  RATE_LIMIT_CHANGE_PASSWORD_USER: ${RATE_LIMIT_CHANGE_PASSWORD_USER:-10}
+  RATE_LIMIT_CHANGE_PASSWORD_USER_WINDOW_SECONDS: ${RATE_LIMIT_CHANGE_PASSWORD_USER_WINDOW_SECONDS:-3600}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  STRIPE_PRO_PRICE_ID: ${STRIPE_PRO_PRICE_ID:-}
 
 services:
   db:
@@ -13,7 +146,7 @@ services:
     volumes:
       - fileflow_db_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-fileflow} -d $${POSTGRES_DB:-fileflow}"]
       interval: 5s
@@ -23,30 +156,44 @@ services:
 
   redis:
     image: redis:7
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-fileflow-dev-redis-only}"]
     volumes:
       - fileflow_redis_data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-fileflow-dev-redis-only}", "--no-auth-warning", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
     restart: unless-stopped
 
+  migrate:
+    build:
+      context: ./backend
+    # Migration gate: applies the full Alembic chain (0001 -> 0002)
+    # and exits 0 only on success. Backend/worker/beat wait for it.
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
+    depends_on:
+      db:
+        condition: service_healthy
+    # No restart: a failed migration must stay failed and visible,
+    # not loop forever.
+    # No HTTP server in this container: healthcheck disabled.
+    healthcheck:
+      disable: true
+    restart: "no"
+
   backend:
     build:
       context: ./backend
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      <<: *backend-env
+      # Bare string, comma-separated string, or JSON list — all parse
+      # (see backend/app/core/config.py). "*" is rejected.
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-generate-a-random-64-char-secret}
-      ENVIRONMENT: ${ENVIRONMENT:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -56,8 +203,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -66,15 +215,14 @@ services:
   worker:
     build:
       context: ./backend
-    # Stage 2: replace with the real Celery entrypoint once workers exist.
-    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info"]
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fileflow}:${POSTGRES_PASSWORD:-change-me-in-production}@db:5432/${POSTGRES_DB:-fileflow}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
-      ENVIRONMENT: ${ENVIRONMENT:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # Stage 2: real Celery worker (app.workers.celery_app).
+    # Stage 4 Phase 3: concurrency 2 (approved decision) — LibreOffice
+    # conversions are memory-hungry, so the worker runs two processes.
+    # -Q default,priority: uploads enqueue on "default" or "priority"
+    # (see app/api/uploads.py); without this a default worker only
+    # consumes the "celery" queue and jobs sit queued forever.
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=2", "-Q", "default,priority"]
+    environment: *backend-env
     volumes:
       - fileflow_storage:/data/storage
     depends_on:
@@ -82,20 +230,54 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      backend:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "celery", "-A", "app.workers.celery_app", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: ./backend
+    # Celery beat — hourly retention cleanup (fileflow.cleanup_expired,
+    # scheduled in app/workers/celery_app.py). Shares the storage
+    # volume so the sweep can delete expired files. --schedule pins the
+    # schedule file on the shared volume so restarts resume it.
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=info", "--schedule", "/data/storage/celerybeat-schedule"]
+    environment: *backend-env
+    volumes:
+      - fileflow_storage:/data/storage
+    depends_on:
+      db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    # No HTTP server in this container: healthcheck disabled.
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
   frontend:
     build:
       context: ./frontend
-    environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      args:
+        # The BROWSER's backend address, baked in at build time.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: unless-stopped
 
 volumes:

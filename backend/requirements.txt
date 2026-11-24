@@ -8,8 +8,12 @@ pydantic-settings>=2.5,<3
 SQLAlchemy>=2.0,<3
 alembic>=1.13,<2
 psycopg[binary]>=3.2,<4
-celery>=5.4,<6
-redis>=5.0,<6
+celery[redis]>=5.4,<6
+# Kombu (Celery's transport library) is pinned explicitly: kombu 5.7's
+# Redis transport metadata requires redis>=6.4.0, so an unpinned /
+# transitive kombu could silently reintroduce the redis 5.x break.
+kombu>=5.5,<6
+redis>=6.4,<7
 python-multipart>=0.0.12,<1
 # Password hashing: argon2 (see docs/ARCHITECTURE.md — chosen over bcrypt
 # for its memory-hardness and because it has no 72-byte password limit).
@@ -24,7 +28,14 @@ pandas>=2.2,<3
 python-docx>=1.1,<2
 python-pptx>=1.0,<2
 Pillow>=10.4,<11
-pytesseract>=0.3.13,<1
+# PDF -> Excel table extraction (Stage 4 Phase 3, Step 3).
+pdfplumber>=0.11,<0.12
+# PDF -> Word layout conversion (Stage 4 Phase 3, Step 4).
+pdf2docx>=0.5.13,<0.6
 # Tests
 httpx>=0.27,<1
 pytest>=8.3,<9
+# fakeredis (with the lua extra, so the rate limiter's Lua script runs
+# in tests): test-only. Provides the in-process Redis the rate limiter
+# counts against when no real server is present. Never a runtime dep.
+fakeredis[lua]>=2.20,<3
